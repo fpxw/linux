@@ -26,6 +26,23 @@
  *              Thomas Gleixner, Mike Kravetz
  */
 
+/*
+ * Linux 2.6.39.4 调度器阅读入口
+ *
+ * 以管道读者确实阻塞、随后被写者唤醒为例，跟踪读者的 task_struct。
+ *   读者睡眠    pipe_wait() 设置等待状态，schedule() 决定是否出队。
+ *   写者唤醒    等待队列回调进入 try_to_wake_up()，激活目标任务。
+ *   读者恢复    pick_next_task() 选中读者，context_switch() 切换上下文。
+ *
+ * 阅读时分清三个问题。p->state 描述任务状态，p->se.on_rq 记录入队
+ * 情况，rq->curr 指向该 CPU 选中的当前任务。TASK_RUNNING 的值为 0，
+ * 正在执行和等待 CPU 的任务都可能处于这个状态。
+ *
+ * 本文件负责公共流程。具体策略沿 p->sched_class 的函数指针查找，
+ * 例如公平类在 sched_fair.c 的 pick_next_task_fair() 中选择任务。
+ * 启动时的队列初始化见 sched_init()，多核拓扑建立见 sched_init_smp()。
+ */
+
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/nmi.h>
@@ -80,8 +97,15 @@
 #include "workqueue_sched.h"
 #include "sched_autogroup.h"
 
+/* 在这个编译单元实例化调度跟踪点。事件字段见 include/trace/events/sched.h。 */
 #define CREATE_TRACE_POINTS
 #include <trace/events/sched.h>
+
+/*
+ * 普通任务的 nice 从 -20 到 19，对应静态优先级 100 到 139。
+ * 例如 nice 0 对应 120。内核优先级数值越小，优先级越高。
+ * 在公平类内部，nice 通过权重影响执行份额，不能单凭它预测下一任务。
+ */
 
 /*
  * Convert user-nice values [ -20 ... 0 ... 19 ]
@@ -106,8 +130,11 @@
  */
 #define NS_TO_JIFFIES(TIME)	((unsigned long)(TIME) / (NSEC_PER_SEC / HZ))
 
+/* 公平调度用 nice 0 的权重 1024 作为换算虚拟运行时间的基准。 */
 #define NICE_0_LOAD		SCHED_LOAD_SCALE
 #define NICE_0_SHIFT		SCHED_LOAD_SHIFT
+
+/* 这里的固定时间片用于实时轮转策略。CFS 的份额见 sched_slice()。 */
 
 /*
  * These are the 'tuning knobs' of the scheduler:
@@ -122,6 +149,10 @@
  */
 #define RUNTIME_INF	((u64)~0ULL)
 
+/*
+ * 这里查的是配置的策略。受优先级继承影响，普通任务也可能暂时以
+ * 实时优先级运行，所以还要区分 rt_prio(p->prio) 和策略判断。
+ */
 static inline int rt_policy(int policy)
 {
 	if (unlikely(policy == SCHED_FIFO || policy == SCHED_RR))
@@ -135,6 +166,11 @@ static inline int task_has_rt_policy(struct task_struct *p)
 }
 
 /*
+ * 实时队列按内部优先级分桶。先从位图找最小的置位下标，再取对应
+ * 链表的队首。最后一个置位是搜索哨兵，没有对应的 queue 元素。
+ */
+
+/*
  * This is the priority-queue data structure of the RT scheduling class:
  */
 struct rt_prio_array {
@@ -142,6 +178,11 @@ struct rt_prio_array {
 	struct list_head queue[MAX_RT_PRIO];
 };
 
+/*
+ * 实时带宽按周期限制一组实时任务可消耗的 CPU 时间。rt_period 是
+ * 补充预算的周期，rt_runtime 是预算（纳秒），RUNTIME_INF 表示不限额。
+ * 各 CPU 已消耗的时间记在 rt_rq 中，不能与单个 RR 任务的时间片混用。
+ */
 struct rt_bandwidth {
 	/* nests inside the rq lock: */
 	raw_spinlock_t		rt_runtime_lock;
@@ -154,6 +195,11 @@ static struct rt_bandwidth def_rt_bandwidth;
 
 static int do_sched_rt_period_timer(struct rt_bandwidth *rt_b, int overrun);
 
+/*
+ * 定时器回调可能晚于预定时间。hrtimer_forward() 返回跨过的周期数，
+ * 由 sched_rt.c 据此更新各实时队列的用量，并检查能否解除限流。
+ * 处理期间又跨过一个周期时继续补算，空闲时允许停止定时器。
+ */
 static enum hrtimer_restart sched_rt_period_timer(struct hrtimer *timer)
 {
 	struct rt_bandwidth *rt_b =
@@ -193,6 +239,10 @@ static inline int rt_bandwidth_enabled(void)
 	return sysctl_sched_rt_runtime >= 0;
 }
 
+/*
+ * 先快速排除不限额或已启动的情形，再持锁复查，避免多个 CPU
+ * 同时为同一个带宽对象启动周期定时器。到期时间按原来的周期推进。
+ */
 static void start_rt_bandwidth(struct rt_bandwidth *rt_b)
 {
 	ktime_t now;
@@ -245,6 +295,11 @@ struct cfs_rq;
 static LIST_HEAD(task_groups);
 
 /* task group related information */
+/*
+ * 任务组在每个 CPU 上都有自己的调度层次。以公平调度为例，
+ * cfs_rq[cpu] 排列组内实体，se[cpu] 代表整个组在父队列中竞争。
+ * 根组没有父实体。shares 是相对权重，实际所得还取决于同层竞争者。
+ */
 struct task_group {
 	struct cgroup_subsys_state css;
 
@@ -306,13 +361,22 @@ struct task_group root_task_group;
 #endif	/* CONFIG_CGROUP_SCHED */
 
 /* CFS-related fields in a runqueue */
+/*
+ * 一个 cfs_rq 表示某个 CPU 上一层公平调度队列。启用组调度后，
+ * 该层的实体既可能是任务，也可能是子组。nr_running 统计本层实体，
+ * 因此不宜把它直接当成整颗 CPU 上所有可运行线程的数量。
+ */
 struct cfs_rq {
 	struct load_weight load;
 	unsigned long nr_running;
 
+	/*
+	 * exec_clock 累计实际执行时间，min_vruntime 是单调前进的虚拟时间基准。
+	 */
 	u64 exec_clock;
 	u64 min_vruntime;
 
+	/* 候选实体按虚拟时间排序。缓存最左节点可省去每次沿树向左查找。 */
 	struct rb_root tasks_timeline;
 	struct rb_node *rb_leftmost;
 
@@ -322,6 +386,9 @@ struct cfs_rq {
 	/*
 	 * 'curr' points to currently running entity on this cfs_rq.
 	 * It is set to NULL otherwise (i.e when none are currently running).
+	 *
+	 * curr 运行时通常已从树上摘下，仍可处于 on_rq 状态。
+	 * next、last、skip 影响实体选择，见 pick_next_entity()。
 	 */
 	struct sched_entity *curr, *next, *last, *skip;
 
@@ -373,6 +440,10 @@ struct cfs_rq {
 };
 
 /* Real-Time classes' related field in a runqueue: */
+/*
+ * 实时调度把优先级选择、跨 CPU 推送和带宽限制放在同一个队列中。
+ * pushable_tasks 用于寻找可迁移的候选者，不能据此枚举所有实时任务。
+ */
 struct rt_rq {
 	struct rt_prio_array active;
 	unsigned long rt_nr_running;
@@ -390,6 +461,10 @@ struct rt_rq {
 	int overloaded;
 	struct plist_head pushable_tasks;
 #endif
+	/*
+	 * rt_time 记录已用时间，rt_runtime 是可用预算。限流后即使还有
+	 * 实时任务排队，该队列也可能暂时无法参与选择。
+	 */
 	int rt_throttled;
 	u64 rt_time;
 	u64 rt_runtime;
@@ -406,6 +481,11 @@ struct rt_rq {
 };
 
 #ifdef CONFIG_SMP
+
+/*
+ * 同一调度分区内的多个 CPU 共享 root_domain。span 记录成员，
+ * online 跟踪已上线的成员。实时类利用该范围内的信息做跨 CPU 迁移。
+ */
 
 /*
  * We add the notion of a root-domain which will be used to define per-domain
@@ -438,6 +518,12 @@ static struct root_domain def_root_domain;
 #endif /* CONFIG_SMP */
 
 /*
+ * 每个 CPU 有一个 rq，连接当前任务、各调度类的队列、时钟及统计。
+ * 读写关键状态时通常持有 rq->lock。涉及两个 CPU 的操作应检查
+ * 双队列锁的获取顺序，以及中途释放锁后是否重新验证了任务归属。
+ */
+
+/*
  * This is the main, per-CPU runqueue data structure.
  *
  * Locking rule: those places that want to lock multiple runqueues
@@ -451,6 +537,8 @@ struct rq {
 	/*
 	 * nr_running and cpu_load should be in the same cacheline because
 	 * remote CPUs use both these fields when doing load calculation.
+	 *
+	 * 可运行任务计数包括正在执行的普通任务，空闲线程本身不占一个名额。
 	 */
 	unsigned long nr_running;
 	#define CPU_LOAD_IDX_MAX 5
@@ -467,6 +555,7 @@ struct rq {
 	unsigned long nr_load_updates;
 	u64 nr_switches;
 
+	/* 顶层公平队列和实时队列各自组织候选者，共用外层 rq 的锁和时钟。 */
 	struct cfs_rq cfs;
 	struct rt_rq rt;
 
@@ -486,16 +575,22 @@ struct rq {
 	 */
 	unsigned long nr_uninterruptible;
 
+	/* curr 随调度切换，idle 在无其他任务时兜底，stop 执行 CPU 停止工作。 */
 	struct task_struct *curr, *idle, *stop;
 	unsigned long next_balance;
 	struct mm_struct *prev_mm;
 
+	/*
+	 * clock 跟踪队列经过的时间，clock_task 用于给任务计时。
+	 * 启用独立中断记账时，后者会扣除相应的中断执行时间。
+	 */
 	u64 clock;
 	u64 clock_task;
 
 	atomic_t nr_iowait;
 
 #ifdef CONFIG_SMP
+	/* rd 指向共享分区，sd 从本 CPU 最小的均衡域沿 parent 向外扩展。 */
 	struct root_domain *rd;
 	struct sched_domain *sd;
 
@@ -524,6 +619,7 @@ struct rq {
 #endif
 
 	/* calc_load related fields */
+	/* 保存负载采样时刻及上次折算的活跃任务数，下次只上报变化量。 */
 	unsigned long calc_load_update;
 	long calc_load_active;
 
@@ -555,6 +651,7 @@ struct rq {
 #endif
 };
 
+/* runqueues 是每 CPU 变量。同一个变量名在不同 CPU 上对应不同实例。 */
 static DEFINE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
 
 
@@ -584,6 +681,10 @@ static inline int cpu_of(struct rq *rq)
 #define for_each_domain(cpu, __sd) \
 	for (__sd = rcu_dereference_check_sched_domain(cpu_rq(cpu)->sd); __sd; __sd = __sd->parent)
 
+/*
+ * cpu_rq 指定 CPU，this_rq 取当前 CPU，task_rq 按任务归属取队列。
+ * 任务迁移会改变归属。需要稳定访问时应检查 task_rq_lock() 的重试逻辑。
+ */
 #define cpu_rq(cpu)		(&per_cpu(runqueues, (cpu)))
 #define this_rq()		(&__get_cpu_var(runqueues))
 #define task_rq(p)		cpu_rq(task_cpu(p))
@@ -591,6 +692,8 @@ static inline int cpu_of(struct rq *rq)
 #define raw_rq()		(&__raw_get_cpu_var(runqueues))
 
 #ifdef CONFIG_CGROUP_SCHED
+
+/* 从 CPU 控制器的子系统状态找回所属组，再考虑自动分组的选择。 */
 
 /*
  * Return the group to which this tasks belongs.
@@ -613,6 +716,10 @@ static inline struct task_group *task_group(struct task_struct *p)
 }
 
 /* Change a task's cfs_rq and parent entity if it moves across CPUs/groups */
+/*
+ * 迁移 CPU 或变更任务组时，重新连接当前层队列和父实体。
+ * 公平实体通过 cfs_rq 找到所属队列，沿 parent 可以逐层访问组实体。
+ */
 static inline void set_task_rq(struct task_struct *p, unsigned int cpu)
 {
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -638,6 +745,10 @@ static inline struct task_group *task_group(struct task_struct *p)
 
 static void update_rq_clock_task(struct rq *rq, s64 delta);
 
+/*
+ * 用目标 CPU 的调度时钟计算增量，更新队列时钟和任务记账时钟。
+ * 调度路径可能要求跳过一次更新，具体要看 skip_clock_update 的值。
+ */
 static void update_rq_clock(struct rq *rq)
 {
 	s64 delta;
@@ -675,6 +786,10 @@ int runqueue_is_locked(int cpu)
  * Debugging: various feature bits
  */
 
+/*
+ * 同一份 sched_features.h 用不同的宏重复展开，先生成特性编号，
+ * 再生成默认位掩码和调试用名称，使各处对特性位置的解释保持一致。
+ */
 #define SCHED_FEAT(name, enabled)	\
 	__SCHED_FEAT_##name ,
 
@@ -718,6 +833,7 @@ static int sched_feat_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+/* 写入特性名会置位，带 NO_ 前缀则清位。未知名称返回 -EINVAL。 */
 static ssize_t
 sched_feat_write(struct file *filp, const char __user *ubuf,
 		size_t cnt, loff_t *ppos)
@@ -800,6 +916,11 @@ const_debug unsigned int sysctl_sched_nr_migrate = 32;
 const_debug unsigned int sysctl_sched_time_avg = MSEC_PER_SEC;
 
 /*
+ * 全局实时参数以微秒表示，默认每 1 秒提供 950 毫秒的实时预算。
+ * 下方接口换算成纳秒，负的 runtime 在内部用 RUNTIME_INF 表示。
+ */
+
+/*
  * period over which we measure -rt task cpu usage in us.
  * default: 1s
  */
@@ -833,11 +954,16 @@ static inline u64 global_rt_runtime(void)
 # define finish_arch_switch(prev)	do { } while (0)
 #endif
 
+/* 此处比较指针。任务处于 TASK_RUNNING 只说明状态，不能代替此判断。 */
 static inline int task_current(struct rq *rq, struct task_struct *p)
 {
 	return rq->curr == p;
 }
 
+/*
+ * 默认路径让 rq 锁跨过底层上下文切换。切出方持锁，切入方在
+ * finish_lock_switch() 中完成解锁。此时栈和 current 已经改变。
+ */
 #ifndef __ARCH_WANT_UNLOCKED_CTXSW
 static inline int task_running(struct rq *rq, struct task_struct *p)
 {
@@ -865,6 +991,11 @@ static inline void finish_lock_switch(struct rq *rq, struct task_struct *prev)
 }
 
 #else /* __ARCH_WANT_UNLOCKED_CTXSW */
+/*
+ * 允许切换前解锁的架构在 SMP 上借助 oncpu 标记过渡期。
+ * 先标记 next 再放锁，切换结束后用写屏障保证对 prev 的修改
+ * 先于清除 prev->oncpu 对外可见，避免其他 CPU 提前复用其上下文。
+ */
 static inline int task_running(struct rq *rq, struct task_struct *p)
 {
 #ifdef CONFIG_SMP
@@ -909,6 +1040,11 @@ static inline void finish_lock_switch(struct rq *rq, struct task_struct *prev)
 #endif /* __ARCH_WANT_UNLOCKED_CTXSW */
 
 /*
+ * TASK_WAKING 表示唤醒者正在选择或更换队列，通常需要等待其结束。
+ * 新建任务也用这个状态，但它的首次入队走 wake_up_new_task()。
+ */
+
+/*
  * Check whether the task is waking, we use this to synchronize ->cpus_allowed
  * against ttwu().
  */
@@ -916,6 +1052,11 @@ static inline int task_is_waking(struct task_struct *p)
 {
 	return unlikely(p->state == TASK_WAKING);
 }
+
+/*
+ * 调用者已关闭本地中断。先读任务归属再加锁，若归属已改变就
+ * 释放旧锁并重试。否则即使锁住了旧队列也保护不了移动后的任务。
+ */
 
 /*
  * __task_rq_lock - lock the runqueue a given task resides on.
@@ -934,6 +1075,11 @@ static inline struct rq *__task_rq_lock(struct task_struct *p)
 		raw_spin_unlock(&rq->lock);
 	}
 }
+
+/*
+ * 这个版本还保存中断状态。重试前恢复，成功后由 task_rq_unlock()
+ * 配对恢复调用者原来的中断状态。
+ */
 
 /*
  * task_rq_lock - lock the runqueue a given task resides on and disable
@@ -995,6 +1141,11 @@ static struct rq *this_rq_lock(void)
  */
 
 /*
+ * 编入高精度调度定时器仍须检查 HRTICK 特性、CPU 活跃状态和
+ * 定时器是否能在高精度模式运行。周期 tick 和高精度事件可以并存。
+ */
+
+/*
  * Use hrtick when:
  *  - enabled by features
  *  - hrtimer is actually high res
@@ -1013,6 +1164,11 @@ static void hrtick_clear(struct rq *rq)
 	if (hrtimer_active(&rq->hrtick_timer))
 		hrtimer_cancel(&rq->hrtick_timer);
 }
+
+/*
+ * 定时器到期时持队列锁更新时钟，再通知当前调度类。最后一个
+ * 参数用于区分这次精确触发与周期性 scheduler_tick()。
+ */
 
 /*
  * High-resolution timer tick.
@@ -1045,6 +1201,11 @@ static void __hrtick_start(void *arg)
 	rq->hrtick_csd_pending = 0;
 	raw_spin_unlock(&rq->lock);
 }
+
+/*
+ * delay 以纳秒为单位。定时器应在目标 CPU 上启动，本地可直接
+ * 设置，远程则通过跨 CPU 调用通知目标处理。
+ */
 
 /*
  * Called to set the hrtick timer state.
@@ -1146,6 +1307,11 @@ static inline void init_hrtick(void)
 #define tsk_is_polling(t) test_tsk_thread_flag(t, TIF_POLLING_NRFLAG)
 #endif
 
+/*
+ * 请求目标任务在合适的时机重新调度。置位不会在这里直接切换栈。
+ * 远端 CPU 若正轮询该标志便可省去重调度 IPI。内存屏障保证先发布
+ * 重调度请求，再检查对方是否仍在轮询，防止双方都错过通知。
+ */
 static void resched_task(struct task_struct *p)
 {
 	int cpu;
@@ -1167,6 +1333,7 @@ static void resched_task(struct task_struct *p)
 		smp_send_reschedule(cpu);
 }
 
+/* 只在能取得目标队列锁时请求其当前任务重新调度，避免在这里阻塞。 */
 static void resched_cpu(int cpu)
 {
 	struct rq *rq = cpu_rq(cpu);
@@ -1179,6 +1346,11 @@ static void resched_cpu(int cpu)
 }
 
 #ifdef CONFIG_NO_HZ
+/*
+ * 尽量把定时器放在已忙碌的 CPU 上，让空闲 CPU 保持低功耗状态。
+ * 优先在本地附近的调度域中查找候选者。
+ */
+
 /*
  * In the semi idle case, use the nearest busy cpu for migrating timers
  * from an idle cpu.  This is good for power-savings.
@@ -1200,6 +1372,11 @@ int get_nohz_timer_target(void)
 	}
 	return cpu;
 }
+/*
+ * 若目标仍空闲，就请求它重新检查调度和定时器状态。对正在轮询
+ * 的目标，写入重调度标志就能传递请求。
+ */
+
 /*
  * When add_timer_on() enqueues a timer into the timer wheel of an
  * idle CPU then this timer might expire before the next timer event
@@ -1247,6 +1424,7 @@ static u64 sched_avg_period(void)
 	return (u64)sysctl_sched_time_avg * NSEC_PER_MSEC / 2;
 }
 
+/* 对历史占用量做周期性衰减。若错过多个更新周期，则需要多次折半。 */
 static void sched_avg_update(struct rq *rq)
 {
 	s64 period = sched_avg_period();
@@ -1270,6 +1448,7 @@ static void sched_rt_avg_update(struct rq *rq, u64 rt_delta)
 }
 
 #else /* !CONFIG_SMP */
+/* 单处理器版本只需设置重调度标志，无需跨 CPU 中断。 */
 static void resched_task(struct task_struct *p)
 {
 	assert_raw_spin_locked(&task_rq(p)->lock);
@@ -1297,6 +1476,13 @@ static void sched_avg_update(struct rq *rq)
  * Shift right and round:
  */
 #define SRR(x, y) (((x) + (1UL << ((y) - 1))) >> (y))
+
+/*
+ * 用定点乘法近似计算 delta_exec × weight / lw->weight。
+ * inv_weight 缓存分母的倒数，权重改变后需要失效重算。大乘积
+ * 分两次带舍入地移位，降低中间值溢出风险。结果上限为 LONG_MAX。
+ * CFS 计算虚拟时间时分子用 NICE_0_LOAD，计算时间份额时分子用实体权重。
+ */
 
 /*
  * delta *= weight / lw
@@ -1328,6 +1514,7 @@ calc_delta_mine(unsigned long delta_exec, unsigned long weight,
 	return (unsigned long)min(tmp, (u64)(unsigned long)LONG_MAX);
 }
 
+/* 增减或重设总权重后都要清空旧倒数，下次计算时再按新分母求值。 */
 static inline void update_load_add(struct load_weight *lw, unsigned long inc)
 {
 	lw->weight += inc;
@@ -1359,6 +1546,12 @@ static inline void update_load_set(struct load_weight *lw, unsigned long w)
 #define WMULT_IDLEPRIO         1431655765
 
 /*
+ * nice 0 和 +5 的权重分别为 1024 和 335。若同层仅这两个
+ * 普通任务持续竞争同一 CPU，长期份额约为 75% 和 25%。同样运行
+ * 1 毫秒，后者的虚拟时间约增长 3.06 毫秒，因而更快让出执行机会。
+ */
+
+/*
  * Nice levels are multiplicative, with a gentle 10% change for every
  * nice level changed. I.e. when a CPU-bound task goes from nice 0 to
  * nice 1, it will get ~10% less CPU time than another CPU-bound task
@@ -1380,6 +1573,8 @@ static const int prio_to_weight[40] = {
  /*  10 */       110,        87,        70,        56,        45,
  /*  15 */        36,        29,        23,        18,        15,
 };
+
+/* 与上表下标一一对应，预先计算定点倒数以减少调度热路径上的除法。 */
 
 /*
  * Inverse (2^32/x) values of the prio_to_weight[] array, precalculated.
@@ -1431,6 +1626,11 @@ static inline void dec_cpu_load(struct rq *rq, unsigned long load)
 typedef int (*tg_visitor)(struct task_group *, void *);
 
 /*
+ * 在 RCU 读侧区间内深度优先遍历任务组树。进入组时调用 down，
+ * 处理完子组后调用 up。用父指针和兄弟链表回溯，避免递归占用内核栈。
+ */
+
+/*
  * Iterate the full tree, calling @down when first entering a node and @up when
  * leaving it for the final time.
  */
@@ -1478,6 +1678,11 @@ static unsigned long weighted_cpuload(const int cpu)
 {
 	return cpu_rq(cpu)->load.weight;
 }
+
+/*
+ * 开启 LB_BIAS 且使用历史样本时，源端取即时与历史负载的较小值，
+ * 下方目标端取较大值。这样对迁移收益的估计较保守，可减少来回搬动。
+ */
 
 /*
  * Return a low guess at the load of a migration-source cpu weighted
@@ -1535,6 +1740,11 @@ static unsigned long cpu_avg_load_per_task(int cpu)
 #ifdef CONFIG_FAIR_GROUP_SCHED
 
 /*
+ * 从根组向下折算负载。子组得到父层 h_load 中与自身实体权重
+ * 相应的部分，使不同层次的工作量可以放到同一尺度上比较。
+ */
+
+/*
  * Compute the cpu's hierarchical load factor for each task group.
  * This needs to be done in a top-down fashion because the load of a child
  * group is a fraction of its parents load.
@@ -1569,6 +1779,11 @@ static void update_h_load(long cpu)
 static void double_rq_lock(struct rq *rq1, struct rq *rq2);
 
 /*
+ * 可抢占内核先放开本地锁，再按统一顺序获取两把锁。返回 1 表示
+ * 本地锁曾经释放过，调用者要考虑临界区内观察到的状态可能已变化。
+ */
+
+/*
  * fair double_lock_balance: Safely acquires both rq->locks in a fair
  * way at the expense of forcing extra atomic operations in all
  * invocations.  This assures that the double_lock is acquired using the
@@ -1588,6 +1803,11 @@ static inline int _double_lock_balance(struct rq *this_rq, struct rq *busiest)
 }
 
 #else
+/*
+ * 其他配置先尝试直接取得第二把锁。若失败且当前顺序会造成反向
+ * 等待，才放开本地锁重新排序。返回值描述是否放过本地锁。
+ */
+
 /*
  * Unfair double_lock_balance: Optimizes throughput at the expense of
  * latency by eliminating extra atomic operations when the locks are
@@ -1638,6 +1858,11 @@ static inline void double_unlock_balance(struct rq *this_rq, struct rq *busiest)
 	raw_spin_unlock(&busiest->lock);
 	lock_set_subclass(&this_rq->lock.dep_map, 0, _RET_IP_);
 }
+
+/*
+ * 两个 CPU 互相迁移任务时，按 rq 地址固定加锁顺序，避免循环等待。
+ * 相同队列只实际加锁一次，__acquire() 用于静态检查的锁状态标注。
+ */
 
 /*
  * double_rq_lock - safely lock two runqueues
@@ -1721,6 +1946,10 @@ static void update_sysctl(void);
 static int get_update_sysctl_factor(void);
 static void update_cpu_load(struct rq *this_rq);
 
+/*
+ * 先写好组调度指针，再发布新的 CPU 编号。其他 CPU 一旦按新编号
+ * 找到任务，就可能在新队列的锁保护下访问这些字段。
+ */
 static inline void __set_task_cpu(struct task_struct *p, unsigned int cpu)
 {
 	set_task_rq(p, cpu);
@@ -1737,6 +1966,10 @@ static inline void __set_task_cpu(struct task_struct *p, unsigned int cpu)
 
 static const struct sched_class rt_sched_class;
 
+/*
+ * 本版本按 stop、实时、公平、空闲的顺序遍历调度类。
+ * .next 链决定类之间的先后，各类内部另有自己的候选者选择规则。
+ */
 #define sched_class_highest (&stop_sched_class)
 #define for_each_class(class) \
    for (class = sched_class_highest; class; class = class->next)
@@ -1753,6 +1986,10 @@ static void dec_nr_running(struct rq *rq)
 	rq->nr_running--;
 }
 
+/*
+ * SCHED_IDLE 是用户可选的低权重策略，仍走公平调度路径。
+ * 每 CPU 的兜底空闲线程使用独立的 idle_sched_class。
+ */
 static void set_load_weight(struct task_struct *p)
 {
 	/*
@@ -1768,6 +2005,10 @@ static void set_load_weight(struct task_struct *p)
 	p->se.load.inv_weight = prio_to_wmult[p->static_prio - MAX_RT_PRIO];
 }
 
+/*
+ * 公共入队先更新时钟和等待统计，再交给调度类维护数据结构，
+ * 最后设置 on_rq。公平类的具体实现是 sched_fair.c 的 enqueue_task_fair()。
+ */
 static void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	update_rq_clock(rq);
@@ -1776,6 +2017,7 @@ static void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	p->se.on_rq = 1;
 }
 
+/* 出队也可能是为了调整优先级或迁移。是否睡眠还要看调用处的 flags。 */
 static void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	update_rq_clock(rq);
@@ -1783,6 +2025,11 @@ static void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	p->sched_class->dequeue_task(rq, p, flags);
 	p->se.on_rq = 0;
 }
+
+/*
+ * 激活在入队之外增加 rq->nr_running。若旧状态还计入不可中断负载，
+ * 这里要减掉对应计数。SMP 唤醒路径可能在进入 TASK_WAKING 前已处理。
+ */
 
 /*
  * activate_task - move a task to the runqueue.
@@ -1795,6 +2042,11 @@ static void activate_task(struct rq *rq, struct task_struct *p, int flags)
 	enqueue_task(rq, p, flags);
 	inc_nr_running(rq);
 }
+
+/*
+ * 睡眠出队先按旧状态判断是否计入负载，再从调度类队列撤下任务。
+ * 本版本的 task_contributes_to_load() 还会排除 PF_FREEZING 任务。
+ */
 
 /*
  * deactivate_task - remove a task from the runqueue.
@@ -1881,6 +2133,11 @@ static inline u64 irq_time_read(int cpu)
 #endif /* CONFIG_64BIT */
 
 /*
+ * 按两次采样间隔累计硬中断和软中断时间。ksoftirqd 以任务身份
+ * 执行的软中断工作留给该线程记账，避免重复扣除。
+ */
+
+/*
  * Called before incrementing preempt_count on {soft,}irq_enter
  * and before decrementing preempt_count on {soft,}irq_exit.
  */
@@ -1916,6 +2173,10 @@ void account_system_vtime(struct task_struct *curr)
 }
 EXPORT_SYMBOL_GPL(account_system_vtime);
 
+/*
+ * 将新统计到的中断时间从本次时钟增量中扣除。扣除量最多为本次
+ * 增量，多出的部分留到以后处理，避免任务时钟因扣除过多而倒退。
+ */
 static void update_rq_clock_task(struct rq *rq, s64 delta)
 {
 	s64 irq_delta;
@@ -1982,6 +2243,7 @@ static int irqtime_account_si_update(void)
 
 #define sched_clock_irqtime	(0)
 
+/* 未单独核算中断时间时，任务时钟直接使用队列时钟的增量。 */
 static void update_rq_clock_task(struct rq *rq, s64 delta)
 {
 	rq->clock_task += delta;
@@ -1989,6 +2251,11 @@ static void update_rq_clock_task(struct rq *rq, s64 delta)
 
 #endif /* CONFIG_IRQ_TIME_ACCOUNTING */
 
+/*
+ * 本版本直接包含调度类的实现文件，共用前面的私有结构和辅助函数。
+ * 跟踪公平调度时从 fair_sched_class 查回调，实时调度看 rt_sched_class。
+ * 这些文件随 sched.c 编译进 sched.o，编译数据库中可能没有单独条目。
+ */
 #include "sched_idletask.c"
 #include "sched_fair.c"
 #include "sched_rt.c"
@@ -1998,6 +2265,7 @@ static void update_rq_clock_task(struct rq *rq, s64 delta)
 # include "sched_debug.c"
 #endif
 
+/* 为每 CPU 的停止线程设置专用调度类。替换时将旧线程交还实时类。 */
 void sched_set_stop_task(int cpu, struct task_struct *stop)
 {
 	struct sched_param param = { .sched_priority = MAX_RT_PRIO - 1 };
@@ -2037,6 +2305,11 @@ static inline int __normal_prio(struct task_struct *p)
 }
 
 /*
+ * 普通任务取静态优先级。实时任务将用户指定的数值反向映射，
+ * 例如用户实时优先级 99 对应内部优先级 0。
+ */
+
+/*
  * Calculate the expected normal priority: i.e. priority
  * without taking RT-inheritance into account. Might be
  * boosted by interactivity modifiers. Changes upon fork,
@@ -2053,6 +2326,11 @@ static inline int normal_prio(struct task_struct *p)
 		prio = __normal_prio(p);
 	return prio;
 }
+
+/*
+ * normal_prio 反映策略和用户参数。若当前有效优先级已在实时区间，
+ * 先保留它，避免调整 nice 时意外撤销实时互斥锁带来的优先级提升。
+ */
 
 /*
  * Calculate the current priority, i.e. the priority
@@ -2083,6 +2361,7 @@ inline int task_curr(const struct task_struct *p)
 	return cpu_curr(task_cpu(p)) == p;
 }
 
+/* 切换调度类需要通知旧类和新类。同一类内的变化由 prio_changed 处理。 */
 static inline void check_class_changed(struct rq *rq, struct task_struct *p,
 				       const struct sched_class *prev_class,
 				       int oldprio)
@@ -2095,6 +2374,10 @@ static inline void check_class_changed(struct rq *rq, struct task_struct *p,
 		p->sched_class->prio_changed(rq, p, oldprio);
 }
 
+/*
+ * 同类任务由该类判断是否抢占，例如 CFS 的 check_preempt_wakeup()。
+ * 不同类则沿 .next 查找，若先遇到新任务的类，就请求当前任务重调度。
+ */
 static void check_preempt_curr(struct rq *rq, struct task_struct *p, int flags)
 {
 	const struct sched_class *class;
@@ -2153,6 +2436,10 @@ task_hot(struct task_struct *p, u64 now, struct sched_domain *sd)
 	return delta < (s64)sysctl_sched_migration_cost;
 }
 
+/*
+ * 跟踪点在实际改变 CPU 编号前发出，只有编号确实改变才增加迁移
+ * 计数。此函数更新归属，已经排队的任务还需要调用者负责出队和入队。
+ */
 void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
 {
 #ifdef CONFIG_SCHED_DEBUG
@@ -2182,6 +2469,11 @@ struct migration_arg {
 static int migration_cpu_stop(void *data);
 
 /*
+ * 这里只判断是否需要主动迁移。既未排队也未执行的睡眠任务
+ * 可以等到下次被唤醒时再确定目标 CPU。
+ */
+
+/*
  * The task's runqueue lock must be held.
  * Returns true if you have to wait for migration thread.
  */
@@ -2193,6 +2485,12 @@ static bool migrate_task(struct task_struct *p, struct rq *rq)
 	 */
 	return p->se.on_rq || task_running(rq, p);
 }
+
+/*
+ * 等待目标既未在 CPU 上执行又不在运行队列中。先无锁观察，再
+ * 加锁复核。已切出却仍在排队时，调用者会短暂睡眠再试。
+ * 非零返回值携带自愿切换计数并设置高位，状态不匹配时返回 0。
+ */
 
 /*
  * wait_task_inactive - wait for a thread to unschedule.
@@ -2302,6 +2600,11 @@ unsigned long wait_task_inactive(struct task_struct *p, long match_state)
 	return ncsw;
 }
 
+/*
+ * 若目标正在另一个 CPU 上执行，用重调度中断使其进入内核。
+ * 这里不负责修改目标的睡眠状态，也不执行入队。
+ */
+
 /***
  * kick_process - kick a running thread to enter/exit the kernel
  * @p: the to-be-kicked thread
@@ -2329,6 +2632,11 @@ EXPORT_SYMBOL_GPL(kick_process);
 #endif /* CONFIG_SMP */
 
 #ifdef CONFIG_SMP
+/*
+ * 首选原 NUMA 节点内允许使用的活跃 CPU，失败后扩大到所有节点。
+ * 若任务的允许集合中已经没有活跃 CPU，再走 cpuset 的回退路径。
+ */
+
 /*
  * ->cpus_allowed is protected by either TASK_WAKING or rq->lock held.
  */
@@ -2363,6 +2671,11 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
 }
 
 /*
+ * 由调度类按唤醒或新建场景提出候选 CPU。公共层再检查亲和性
+ * 和在线状态，必要时调用 select_fallback_rq() 重新选择。
+ */
+
+/*
  * The caller (fork, wakeup) owns TASK_WAKING, ->cpus_allowed is stable.
  */
 static inline
@@ -2387,6 +2700,7 @@ int select_task_rq(struct rq *rq, struct task_struct *p, int sd_flags, int wake_
 	return cpu;
 }
 
+/* 平滑更新均值。每次吸收样本与旧值之差的八分之一，差值可为负。 */
 static void update_avg(u64 *avg, u64 sample)
 {
 	s64 diff = sample - *avg;
@@ -2394,6 +2708,10 @@ static void update_avg(u64 *avg, u64 sample)
 }
 #endif
 
+/*
+ * 先按本地、远程、同步和迁移等维度记录本次激活，再真正入队。
+ * 同步唤醒与跨 CPU 迁移是不同维度，一次唤醒可以同时符合多项。
+ */
 static inline void ttwu_activate(struct task_struct *p, struct rq *rq,
 				 bool is_sync, bool is_migrate, bool is_local,
 				 unsigned long en_flags)
@@ -2411,6 +2729,12 @@ static inline void ttwu_activate(struct task_struct *p, struct rq *rq,
 	activate_task(rq, p, en_flags);
 }
 
+/*
+ * 注意本版本的事件顺序。先记录 sched_wakeup，再检查抢占，最后
+ * 显式写入 TASK_RUNNING。事件行首是执行唤醒代码的上下文，事件里的
+ * pid 才是目标任务。用成功唤醒到同一 pid 下一次切入的间隔估计延迟，
+ * 其中还包含部分调度开销。目标已入队时也可能记录 success=0。
+ */
 static inline void ttwu_post_activation(struct task_struct *p, struct rq *rq,
 					int wake_flags, bool success)
 {
@@ -2422,6 +2746,7 @@ static inline void ttwu_post_activation(struct task_struct *p, struct rq *rq,
 	if (p->sched_class->task_woken)
 		p->sched_class->task_woken(rq, p);
 
+	/* 以本次唤醒结束空闲区间，过长的样本会被限制，避免拉高平均值。 */
 	if (unlikely(rq->idle_stamp)) {
 		u64 delta = rq->clock - rq->idle_stamp;
 		u64 max = 2*sysctl_sched_migration_cost;
@@ -2434,9 +2759,20 @@ static inline void ttwu_post_activation(struct task_struct *p, struct rq *rq,
 	}
 #endif
 	/* if a worker is waking up, notify workqueue */
+	/* 只为本次真正激活的 worker 通知工作队列，避免重复计算并发数。 */
 	if ((p->flags & PF_WQ_WORKER) && success)
 		wq_worker_waking_up(p, cpu_of(rq));
 }
+
+/*
+ * 普通唤醒的核心路径。p 是待唤醒任务，state 是允许唤醒的状态掩码，
+ * wake_flags 描述这次唤醒的性质。以管道为例，写者沿等待项回调走到
+ * 这里，读者可能正处于 TASK_INTERRUPTIBLE，也可能尚未真正切出。
+ *
+ * 状态不匹配时直接返回 0。已入队时跳到 out_running，恢复运行状态
+ * 但不重复入队，仍然返回 0。只有调用 ttwu_activate() 才会返回 1。
+ * 成功只说明任务重新获得运行资格，何时切入取决于目标队列后续的选择。
+ */
 
 /**
  * try_to_wake_up - wake up a thread
@@ -2461,13 +2797,16 @@ static int try_to_wake_up(struct task_struct *p, unsigned int state,
 	unsigned long en_flags = ENQUEUE_WAKEUP;
 	struct rq *rq;
 
+	/* get_cpu() 禁止当前执行者被抢占，使 this_cpu 在本次操作中保持稳定。 */
 	this_cpu = get_cpu();
 
 	smp_wmb();
 	rq = task_rq_lock(p, &flags);
+	/* TASK_RUNNING 为 0，不会匹配任何等待状态位，因而不会重复唤醒。 */
 	if (!(p->state & state))
 		goto out;
 
+	/* 典型竞态是读者已设睡眠状态，但还没在 schedule() 中出队。 */
 	if (p->se.on_rq)
 		goto out_running;
 
@@ -2475,6 +2814,10 @@ static int try_to_wake_up(struct task_struct *p, unsigned int state,
 	orig_cpu = cpu;
 
 #ifdef CONFIG_SMP
+	/*
+	 * 在允许切换前解锁的架构上，任务可能已经出队却尚未停止执行。
+	 * 此时沿用原 CPU，跳过重新选址，避免在两个 CPU 上同时执行。
+	 */
 	if (unlikely(task_running(rq, p)))
 		goto out_activate;
 
@@ -2483,6 +2826,9 @@ static int try_to_wake_up(struct task_struct *p, unsigned int state,
 	 * we put the task in TASK_WAKING state.
 	 *
 	 * First fix up the nr_uninterruptible count:
+	 *
+	 * 趁原来的睡眠状态仍可识别，先撤销不可中断负载的计数。
+	 * 改为 TASK_WAKING 后，activate_task() 不会再次扣除这笔计数。
 	 */
 	if (task_contributes_to_load(p)) {
 		if (likely(cpu_online(orig_cpu)))
@@ -2490,18 +2836,25 @@ static int try_to_wake_up(struct task_struct *p, unsigned int state,
 		else
 			this_rq()->nr_uninterruptible--;
 	}
+	/* 标记唤醒进行中，使调整亲和性等路径能识别接下来的换锁窗口。 */
 	p->state = TASK_WAKING;
 
+	/*
+	 * CFS 的 task_waking_fair() 先减去原队列的 min_vruntime。
+	 * ENQUEUE_WAKING 提醒目标队列入队时按自己的时间基准还原。
+	 */
 	if (p->sched_class->task_waking) {
 		p->sched_class->task_waking(rq, p);
 		en_flags |= ENQUEUE_WAKING;
 	}
 
+	/* 由调度类选择 CPU，必要时更新归属。此时 p 尚未入队。 */
 	cpu = select_task_rq(rq, p, SD_BALANCE_WAKE, wake_flags);
 	if (cpu != orig_cpu)
 		set_task_cpu(p, cpu);
 	__task_rq_unlock(rq);
 
+	/* 旧锁已经释放，本地中断仍关闭。取得目标锁后才操作其可运行集合。 */
 	rq = cpu_rq(cpu);
 	raw_spin_lock(&rq->lock);
 
@@ -2515,6 +2868,7 @@ static int try_to_wake_up(struct task_struct *p, unsigned int state,
 	WARN_ON(p->state != TASK_WAKING);
 
 #ifdef CONFIG_SCHEDSTATS
+	/* 本地唤醒直接记数。远程唤醒归入第一个同时覆盖双方的调度域。 */
 	schedstat_inc(rq, ttwu_count);
 	if (cpu == this_cpu)
 		schedstat_inc(rq, ttwu_local);
@@ -2531,6 +2885,7 @@ static int try_to_wake_up(struct task_struct *p, unsigned int state,
 
 out_activate:
 #endif /* CONFIG_SMP */
+	/* 在选定的队列上激活一次，随后与已在队列中的分支共用收尾逻辑。 */
 	ttwu_activate(p, rq, wake_flags & WF_SYNC, orig_cpu != cpu,
 		      cpu == this_cpu, en_flags);
 	success = 1;
@@ -2542,6 +2897,11 @@ out:
 
 	return success;
 }
+
+/*
+ * schedule() 内的工作队列专用路径。调用方已经持有本地 rq 锁，
+ * 目标在同一 CPU 上且不能是 current，因此不再重复加锁和选择 CPU。
+ */
 
 /**
  * try_to_wake_up_local - try to wake up a local task with rq lock held
@@ -2574,6 +2934,11 @@ static void try_to_wake_up_local(struct task_struct *p)
 	ttwu_post_activation(p, rq, 0, success);
 }
 
+/*
+ * TASK_ALL 在这里覆盖普通睡眠、停止和被跟踪状态。若调用者只想
+ * 唤醒特定状态的任务，可以用下方的 wake_up_state() 传入状态掩码。
+ */
+
 /**
  * wake_up_process - Wake up a specific process
  * @p: The process to be woken up.
@@ -2595,6 +2960,11 @@ int wake_up_state(struct task_struct *p, unsigned int state)
 {
 	return try_to_wake_up(p, state, 0);
 }
+
+/*
+ * 复位从父任务复制来的执行时间、迁移计数和链表节点。此时
+ * on_rq 为 0。后面调度类的 task_fork 回调还可以调整初始虚拟时间。
+ */
 
 /*
  * Perform scheduler related setup for a newly forked process p.
@@ -2624,6 +2994,11 @@ static void __sched_fork(struct task_struct *p)
 }
 
 /*
+ * fork 的调度初始化阶段。新任务先具备可运行状态，但还没有进入
+ * 运行队列，不能立即被选中。首次入队要等 wake_up_new_task()。
+ */
+
+/*
  * fork()/clone()-time setup:
  */
 void sched_fork(struct task_struct *p, int clone_flags)
@@ -2640,6 +3015,9 @@ void sched_fork(struct task_struct *p, int clone_flags)
 
 	/*
 	 * Revert to default priority/policy on fork if requested.
+	 *
+	 * 若请求在 fork 时重置策略，子任务继承的实时策略会转为普通策略，
+	 * 负 nice 值也会复位。清除标记后不再自动传给下一代。
 	 */
 	if (unlikely(p->sched_reset_on_fork)) {
 		if (p->policy == SCHED_FIFO || p->policy == SCHED_RR) {
@@ -2662,12 +3040,15 @@ void sched_fork(struct task_struct *p, int clone_flags)
 
 	/*
 	 * Make sure we do not leak PI boosting priority to the child.
+	 *
+	 * 这里读取父任务的 normal_prio，避免把临时继承的高优先级传给子任务。
 	 */
 	p->prio = current->normal_prio;
 
 	if (!rt_prio(p->prio))
 		p->sched_class = &fair_sched_class;
 
+	/* 公平类进入 task_fork_fair()，结合当前实体和队列基准放置子实体。 */
 	if (p->sched_class->task_fork)
 		p->sched_class->task_fork(p);
 
@@ -2701,6 +3082,12 @@ void sched_fork(struct task_struct *p, int clone_flags)
 }
 
 /*
+ * 新任务首次激活有独立入口。选 CPU 时传 SD_BALANCE_FORK，
+ * 检查抢占时传 WF_FORK。分析首次运行延迟应从 sched_wakeup_new
+ * 跟到同一任务的第一次 sched_switch 切入，后续睡眠唤醒再看 sched_wakeup。
+ */
+
+/*
  * wake_up_new_task - wake up a newly created task for the first time.
  *
  * This function will do some initial scheduler statistics housekeeping
@@ -2724,6 +3111,8 @@ void wake_up_new_task(struct task_struct *p, unsigned long clone_flags)
 	 *
 	 * We set TASK_WAKING so that select_task_rq() can drop rq->lock
 	 * without people poking at ->cpus_allowed.
+	 *
+	 * 在临近入队时再选 CPU，缩短亲和性和热插拔变化造成的影响窗口。
 	 */
 	cpu = select_task_rq(rq, p, SD_BALANCE_FORK, 0);
 	set_task_cpu(p, cpu);
@@ -2732,6 +3121,7 @@ void wake_up_new_task(struct task_struct *p, unsigned long clone_flags)
 	task_rq_unlock(rq, &flags);
 #endif
 
+	/* 按选定后的 CPU 重新锁定任务队列，首次入队不带普通睡眠唤醒标志。 */
 	rq = task_rq_lock(p, &flags);
 	activate_task(rq, p, 0);
 	trace_sched_wakeup_new(p, 1);
@@ -2745,6 +3135,11 @@ void wake_up_new_task(struct task_struct *p, unsigned long clone_flags)
 }
 
 #ifdef CONFIG_PREEMPT_NOTIFIERS
+
+/*
+ * 将通知器挂到当前任务上。切出时可获知下一任务，切入时可获知
+ * 恢复执行所在的 CPU。与调度类负责的任务选择分开处理。
+ */
 
 /**
  * preempt_notifier_register - tell me when current is being preempted & rescheduled
@@ -2802,6 +3197,12 @@ fire_sched_out_preempt_notifiers(struct task_struct *curr,
 
 #endif /* CONFIG_PREEMPT_NOTIFIERS */
 
+/*
+ * 切换准备仍在切出任务的栈上执行。先结算调度统计并通知 perf 和
+ * 抢占通知器，再做锁与架构准备。此时 rq->curr 已经指向 next，
+ * 但下面的 trace_sched_switch() 仍早于真正切换寄存器和栈的 switch_to()。
+ */
+
 /**
  * prepare_task_switch - prepare to switch tasks
  * @rq: the runqueue preparing to switch
@@ -2826,6 +3227,11 @@ prepare_task_switch(struct rq *rq, struct task_struct *prev,
 	prepare_arch_switch(next);
 	trace_sched_switch(prev, next);
 }
+
+/*
+ * 由切入任务完成上一次切换的收尾。这里的 prev 是刚刚被换下的任务。
+ * 先处理切换状态和队列锁，再释放可能触发复杂清理的地址空间引用。
+ */
 
 /**
  * finish_task_switch - clean up after a task-switch
@@ -2860,6 +3266,8 @@ static void finish_task_switch(struct rq *rq, struct task_struct *prev)
 	 * there before we look at prev->state, and then the reference would
 	 * be dropped twice.
 	 *		Manfred Spraul <manfred@colorfullife.com>
+	 *
+	 * 先保存状态，避免放锁后 prev 又在其他 CPU 上退出，导致重复释放引用。
 	 */
 	prev_state = prev->state;
 	finish_arch_switch(prev);
@@ -2870,11 +3278,16 @@ static void finish_task_switch(struct rq *rq, struct task_struct *prev)
 #ifdef __ARCH_WANT_INTERRUPTS_ON_CTXSW
 	local_irq_enable();
 #endif /* __ARCH_WANT_INTERRUPTS_ON_CTXSW */
+	/* 默认架构在这里释放跨越 switch_to() 的队列锁并恢复本地中断。 */
 	finish_lock_switch(rq, prev);
 
 	fire_sched_in_preempt_notifiers(current);
 	if (mm)
 		mmdrop(mm);
+	/*
+	 * 已退出任务最后一次调用 schedule() 后不会再返回，
+	 * 由切入任务代为释放其作为 current 持有的引用。
+	 */
 	if (unlikely(prev_state == TASK_DEAD)) {
 		/*
 		 * Remove function-return probe instances associated with this
@@ -2895,6 +3308,7 @@ static inline void pre_schedule(struct rq *rq, struct task_struct *prev)
 }
 
 /* rq->lock is NOT held, but preemption is disabled */
+/* 选定任务后，调度类可能还有额外工作。这里重新加锁并按当前类分派。 */
 static inline void post_schedule(struct rq *rq)
 {
 	if (rq->post_schedule) {
@@ -2920,6 +3334,11 @@ static inline void post_schedule(struct rq *rq)
 }
 
 #endif
+
+/*
+ * 新任务还没有先前挂起的 schedule() 调用栈。首次运行从架构的
+ * fork 返回路径进入此处，补做切换收尾，并按需要向用户地址写入 TID。
+ */
 
 /**
  * schedule_tail - first thing a freshly forked thread must call.
@@ -2947,6 +3366,12 @@ asmlinkage void schedule_tail(struct task_struct *prev)
 }
 
 /*
+ * 一次上下文切换包括两件相关但独立的工作。先处理地址空间，再由
+ * 架构的 switch_to() 保存和恢复内核栈、寄存器等状态。即使两个线程
+ * 共享同一个 mm，切换任务时仍需要执行后一步。
+ */
+
+/*
  * context_switch - switch to the new MM and the new
  * thread's register state.
  */
@@ -2958,6 +3383,7 @@ context_switch(struct rq *rq, struct task_struct *prev,
 
 	prepare_task_switch(rq, prev, next);
 
+	/* mm 是 next 自己的用户地址空间，oldmm 是 prev 实际使用的地址空间。 */
 	mm = next->mm;
 	oldmm = prev->active_mm;
 	/*
@@ -2967,6 +3393,10 @@ context_switch(struct rq *rq, struct task_struct *prev,
 	 */
 	arch_start_context_switch(prev);
 
+	/*
+	 * 内核线程通常没有自己的 mm，借用 oldmm 并增加 mm_count 引用。
+	 * 进入惰性 TLB 模式后，具体的地址转换维护由架构代码处理。
+	 */
 	if (!mm) {
 		next->active_mm = oldmm;
 		atomic_inc(&oldmm->mm_count);
@@ -2974,6 +3404,7 @@ context_switch(struct rq *rq, struct task_struct *prev,
 	} else
 		switch_mm(oldmm, mm, next);
 
+	/* 切出的内核线程归还借用的引用，延迟到 finish_task_switch() 释放。 */
 	if (!prev->mm) {
 		prev->active_mm = NULL;
 		rq->prev_mm = oldmm;
@@ -2989,6 +3420,11 @@ context_switch(struct rq *rq, struct task_struct *prev,
 #endif
 
 	/* Here we just switch the register state and the stack. */
+	/*
+	 * 第三个参数用于接收刚被换下的任务。以 A 切到 B 为例，若 B 曾经
+	 * 在这里切出，现在恢复的是 B 的栈，B 看到的输出 prev 是 A。
+	 * 不能按普通函数调用理解成 A 立即在自己的栈上继续执行。
+	 */
 	switch_to(prev, next, prev);
 
 	barrier();
@@ -2996,9 +3432,13 @@ context_switch(struct rq *rq, struct task_struct *prev,
 	 * this_rq must be evaluated again because prev may have moved
 	 * CPUs since it called schedule(), thus the 'rq' on its stack
 	 * frame will be invalid.
+	 *
+	 * 恢复者可能已经换过 CPU，必须重新获取当前队列，不能复用旧栈里的 rq。
 	 */
 	finish_task_switch(this_rq(), prev);
 }
+
+/* 汇总在线 CPU 的可运行任务数。各 CPU 可同时更新，结果是近似快照。 */
 
 /*
  * nr_running, nr_uninterruptible and nr_context_switches:
@@ -3017,6 +3457,10 @@ unsigned long nr_running(void)
 	return sum;
 }
 
+/*
+ * 睡眠和唤醒可能发生在不同 CPU，单个队列的不可中断计数可能失衡。
+ * 汇总所有可能的 CPU 后才有全局意义，瞬时负值按 0 返回。
+ */
 unsigned long nr_uninterruptible(void)
 {
 	unsigned long i, sum = 0;
@@ -3045,6 +3489,7 @@ unsigned long long nr_context_switches(void)
 	return sum;
 }
 
+/* 这里统计进入 I/O 等待记账区间的任务数，区别于按时间累计的 iowait。 */
 unsigned long nr_iowait(void)
 {
 	unsigned long i, sum = 0;
@@ -3074,6 +3519,11 @@ static unsigned long calc_load_update;
 unsigned long avenrun[3];
 EXPORT_SYMBOL(avenrun);
 
+/*
+ * 全局平均负载的输入是可运行任务数加计入负载的不可中断任务数。
+ * 每个 CPU 只上报相对上次的增量。等待 I/O 的任务可能推高平均负载，
+ * 所以单凭 load average 很高不能断定 CPU 一直忙于计算。
+ */
 static long calc_load_fold_active(struct rq *this_rq)
 {
 	long nr_active, delta = 0;
@@ -3089,6 +3539,10 @@ static long calc_load_fold_active(struct rq *this_rq)
 	return delta;
 }
 
+/*
+ * 定点指数平滑。旧值按 exp 衰减，当前活跃量按剩余权重加入。
+ * 两项都带有定点缩放，最后加半个单位再右移，减少截断误差。
+ */
 static unsigned long
 calc_load(unsigned long load, unsigned long exp, unsigned long active)
 {
@@ -3106,6 +3560,7 @@ calc_load(unsigned long load, unsigned long exp, unsigned long active)
  */
 static atomic_long_t calc_load_tasks_idle;
 
+/* 空闲 CPU 停止周期 tick 前先折算一次增量，留给后续采样合并。 */
 static void calc_load_account_idle(struct rq *this_rq)
 {
 	long delta;
@@ -3127,6 +3582,8 @@ static long calc_load_fold_idle(void)
 
 	return delta;
 }
+
+/* 用平方求幂在对数次迭代内算出多个采样周期的累计衰减系数。 */
 
 /**
  * fixed_power_int - compute: x^n, in O(log n) time
@@ -3195,6 +3652,11 @@ calc_load_n(unsigned long load, unsigned long exp,
 
 	return calc_load(load, fixed_power_int(exp, FSHIFT, n), active);
 }
+
+/*
+ * NO_HZ 可能跳过若干采样点。合入空闲增量后，用 exp 的 n 次幂
+ * 批量推进平均负载，避免为每一个漏掉的周期重新执行一次平滑。
+ */
 
 /*
  * NO_HZ can leave us missing all per-cpu ticks calling
@@ -3280,6 +3742,11 @@ void get_avenrun(unsigned long *loads, unsigned long offset, int shift)
 }
 
 /*
+ * 更新 1、5、15 分钟的指数平均负载。普通更新在采样点后预留
+ * 10 个 jiffy，让各 CPU 有时间把自己的变化量汇入 calc_load_tasks。
+ */
+
+/*
  * calc_load - update the avenrun load estimates 10 ticks after the
  * CPUs have updated calc_load_tasks.
  */
@@ -3301,6 +3768,8 @@ void calc_global_load(unsigned long ticks)
 
 	calc_load_update += LOAD_FREQ;
 }
+
+/* 本地到达采样点才提交变化量，减少对全局原子计数器的争用。 */
 
 /*
  * Called from update_cpu_load() to periodically update this CPU's
@@ -3360,6 +3829,11 @@ static const unsigned char
 					{120, 112, 98, 76, 45, 16, 2} };
 
 /*
+ * 根据跳过的更新次数衰减旧负载。间隔过长直接归零，其余情况
+ * 按次数的二进制位选择预先算好的衰减因子。
+ */
+
+/*
  * Update cpu_load for any missed ticks, due to tickless idle. The backlog
  * would be when CPU is idle and so we just decay the old load without
  * adding any new load.
@@ -3387,6 +3861,12 @@ decay_load_missed(unsigned long load, unsigned long missed_updates, int idx)
 	}
 	return load;
 }
+
+/*
+ * 这里维护单个 CPU 的加权负载历史，供均衡决策使用。下标 0 保存
+ * 本次权重总和，下标 i 的新样本权重为 1/2^i。下标越大越平滑。
+ * 与上方按任务数计算的全局 avenrun 使用不同的输入和时间尺度。
+ */
 
 /*
  * Update rq->cpu_load[] statistics. This function is usually called every
@@ -3443,6 +3923,11 @@ static void update_cpu_load_active(struct rq *this_rq)
 #ifdef CONFIG_SMP
 
 /*
+ * 执行新程序时，调度类有机会按 SD_BALANCE_EXEC 重新选择 CPU。
+ * 若目标有效且需要迁移，先释放队列锁，再请源 CPU 的停止线程处理。
+ */
+
+/*
  * sched_exec - execve() is a valuable balancing opportunity, because at
  * this point the task has the smallest effective memory and cache footprint.
  */
@@ -3480,6 +3965,11 @@ DEFINE_PER_CPU(struct kernel_stat, kstat);
 EXPORT_PER_CPU_SYMBOL(kstat);
 
 /*
+ * 任务还在运行时，最近一次 exec_start 之后的时间可能尚未结算。
+ * 持队列锁更新时钟并计算差值。若按有符号数解释为负，则按 0 返回。
+ */
+
+/*
  * Return any ns on the sched_clock that have not yet been accounted in
  * @p in case that task is currently running.
  *
@@ -3513,6 +4003,11 @@ unsigned long long task_delta_exec(struct task_struct *p)
 }
 
 /*
+ * 返回已结算的 sum_exec_runtime 加本次未结算增量，单位为纳秒。
+ * 查询时没有把增量再写回累计值，避免下一次正常记账时重复计算。
+ */
+
+/*
  * Return accounted runtime for the task.
  * In case the task is currently running, return the runtime plus current's
  * pending runtime that have not been accounted yet.
@@ -3529,6 +4024,11 @@ unsigned long long task_sched_runtime(struct task_struct *p)
 
 	return ns;
 }
+
+/*
+ * 汇总线程组已记账的时间，再补上所查询任务 p 正在执行的增量。
+ * 其他 CPU 上并行线程的未结算部分可能要等各自下次更新才能看到。
+ */
 
 /*
  * Return sum_exec_runtime for the thread group.
@@ -3553,6 +4053,11 @@ unsigned long long thread_group_sched_runtime(struct task_struct *p)
 
 	return ns;
 }
+
+/*
+ * 用户时间分别进入任务、线程组、CPU 与 cpuacct 的统计。CPU 统计
+ * 把正 nice 值任务的用户时间放入 nice 栏，其余放入 user 栏。
+ */
 
 /*
  * Account user cpu time to a process.
@@ -3582,6 +4087,11 @@ void account_user_time(struct task_struct *p, cputime_t cputime,
 	/* Account for user time used */
 	acct_update_integrals(p);
 }
+
+/*
+ * 运行客户机的时间既累计到用户时间，又单独记录 guest 分量。
+ * 解释 CPU 时间分布时，要避免把 guest 与已包含它的 user 重复相加。
+ */
 
 /*
  * Account guest cpu time to a process.
@@ -3640,6 +4150,11 @@ void __account_system_time(struct task_struct *p, cputime_t cputime,
 }
 
 /*
+ * 扣除本次采样本身引入的中断偏移，再区分虚拟 CPU 运行、硬中断、
+ * 软中断和普通内核执行，为系统时间选取相应的 CPU 统计栏。
+ */
+
+/*
  * Account system cpu time to a process.
  * @p: the process that the cpu time gets accounted to
  * @hardirq_offset: the offset to subtract from hardirq_count()
@@ -3667,6 +4182,8 @@ void account_system_time(struct task_struct *p, int hardirq_offset,
 	__account_system_time(p, cputime, cputime_scaled, target_cputime64);
 }
 
+/* 虚拟 CPU 被宿主调度出去的失窃时间单独记录在 steal 栏。 */
+
 /*
  * Account for involuntary wait time.
  * @cputime: the cpu time spent in involuntary wait
@@ -3678,6 +4195,12 @@ void account_steal_time(cputime_t cputime)
 
 	cpustat->steal = cputime64_add(cpustat->steal, cputime64);
 }
+
+/*
+ * CPU 空闲时，若本队列仍有 I/O 等待者，这段空闲时间计入 iowait。
+ * 多个任务同时等待不会使这一段时间成倍增加。它也无法直接给出
+ * 单个请求的设备服务时间，排查慢读还应核对请求发出和完成事件。
+ */
 
 /*
  * Account for idle time.
@@ -3698,6 +4221,11 @@ void account_idle_time(cputime_t cputime)
 #ifndef CONFIG_VIRT_CPU_ACCOUNTING
 
 #ifdef CONFIG_IRQ_TIME_ACCOUNTING
+/*
+ * 优先补记已测得的硬、软中断时间，剩余 tick 按所在上下文归类。
+ * ksoftirqd 的执行同时计入线程系统时间和 CPU 的软中断统计栏。
+ */
+
 /*
  * Account a tick to a process and cpustat
  * @p: the process that the cpu time gets accounted to
@@ -3763,6 +4291,11 @@ static void irqtime_account_idle_ticks(int ticks) {}
 static void irqtime_account_process_tick(struct task_struct *p, int user_tick,
 						struct rq *rq) {}
 #endif /* CONFIG_IRQ_TIME_ACCOUNTING */
+
+/*
+ * tick 记账按采样瞬间的上下文分配一个 jiffy。启用更细的中断
+ * 计时后先走上面的专用路径。实际调度决策在 scheduler_tick() 中进行。
+ */
 
 /*
  * Account a single tick of cpu time.
@@ -3840,6 +4373,10 @@ void thread_group_times(struct task_struct *p, cputime_t *ut, cputime_t *st)
 # define nsecs_to_cputime(__nsecs)	nsecs_to_jiffies(__nsecs)
 #endif
 
+/*
+ * 无虚拟 CPU 时间记账时，用采样得到的用户态与系统态比例拆分
+ * 实际运行总量。prev_utime 和 prev_stime 分别保证返回值不倒退。
+ */
 void task_times(struct task_struct *p, cputime_t *ut, cputime_t *st)
 {
 	cputime_t rtime, utime = p->utime, total = cputime_add(utime, p->stime);
@@ -3901,6 +4438,12 @@ void thread_group_times(struct task_struct *p, cputime_t *ut, cputime_t *st)
 #endif
 
 /*
+ * 周期调度入口，见 kernel/timer.c 的 update_process_times()。
+ * 在中断上下文持 rq 锁推进时钟、更新负载，再由当前调度类做记账和
+ * 抢占判断。一次 tick 可能只设置重调度标志，未必发生任务切换。
+ */
+
+/*
  * This function gets called by the timer code, with HZ frequency.
  * We call it with interrupts disabled.
  *
@@ -3918,6 +4461,10 @@ void scheduler_tick(void)
 	raw_spin_lock(&rq->lock);
 	update_rq_clock(rq);
 	update_cpu_load_active(rq);
+	/*
+	 * 公平类从 task_tick_fair() 进入 entity_tick()。
+	 * 实时类由 task_tick_rt() 处理。
+	 */
 	curr->sched_class->task_tick(rq, curr, 0);
 	raw_spin_unlock(&rq->lock);
 
@@ -3925,6 +4472,7 @@ void scheduler_tick(void)
 
 #ifdef CONFIG_SMP
 	rq->idle_at_tick = idle_cpu(cpu);
+	/* 判断是否到达均衡时机，必要时安排 SCHED_SOFTIRQ 处理跨 CPU 均衡。 */
 	trigger_load_balance(rq, cpu);
 #endif
 }
@@ -3942,6 +4490,10 @@ notrace unsigned long get_parent_ip(unsigned long addr)
 #if defined(CONFIG_PREEMPT) && (defined(CONFIG_DEBUG_PREEMPT) || \
 				defined(CONFIG_PREEMPT_TRACER))
 
+/*
+ * 抢占计数记录嵌套层次。调试配置在加减时检查溢出、下溢等异常，
+ * 跟踪时尤其要看首次禁止抢占和最后一次恢复抢占的边界。
+ */
 void __kprobes add_preempt_count(int val)
 {
 #ifdef CONFIG_DEBUG_PREEMPT
@@ -4010,6 +4562,11 @@ static noinline void __schedule_bug(struct task_struct *prev)
 }
 
 /*
+ * schedule() 自身已禁止抢占。这里排查进入调度器之前是否已处于
+ * 不允许睡眠的上下文，例如持有自旋锁时调用了可能阻塞的函数。
+ */
+
+/*
  * Various schedule()-time debugging checks and statistics:
  */
 static inline void schedule_debug(struct task_struct *prev)
@@ -4033,12 +4590,21 @@ static inline void schedule_debug(struct task_struct *prev)
 #endif
 }
 
+/*
+ * 让原调度类结算并放回仍可运行的实体。已睡眠出队的公平实体
+ * 不会重新插入树中，具体条件见 put_prev_entity() 的 on_rq 判断。
+ */
 static void put_prev_task(struct rq *rq, struct task_struct *prev)
 {
 	if (prev->se.on_rq)
 		update_rq_clock(rq);
 	prev->sched_class->put_prev_task(rq, prev);
 }
+
+/*
+ * 快速路径在计数相符时先问公平类。没有候选者就按调度类顺序
+ * 重新遍历，取第一个返回非空任务的类。最终空闲类总能给出 idle。
+ */
 
 /*
  * Pick up the highest-prio task:
@@ -4054,11 +4620,13 @@ pick_next_task(struct rq *rq)
 	 * the fair class we can call that function directly:
 	 */
 	if (likely(rq->nr_running == rq->cfs.nr_running)) {
+		/* 组调度时逐层选择实体，见 pick_next_task_fair()。 */
 		p = fair_sched_class.pick_next_task(rq);
 		if (likely(p))
 			return p;
 	}
 
+	/* 跨类选择先比较类的顺序。同一类内部才使用该类自己的排序依据。 */
 	for_each_class(class) {
 		p = class->pick_next_task(rq);
 		if (p)
@@ -4069,31 +4637,73 @@ pick_next_task(struct rq *rq)
 }
 
 /*
+ * 调度主循环。读这段代码时始终跟踪 prev、next 和 rq->curr。
+ * 调用方可能已在等待队列里登记并设置了睡眠状态，也可能只是因为
+ * 需要重新分配 CPU 而进来。这里依次决定原任务是否继续参与竞争、
+ * 选中哪个任务，以及是否真的需要切换。
+ *
+ * 以 fs/pipe.c 的 pipe_wait() 为例，读者设置 TASK_INTERRUPTIBLE
+ * 并放开管道锁后调用这里。若读者确实睡下，直到将来再次被选中，
+ * 它才会从这次 schedule() 返回并继续执行 finish_wait()。
+ */
+
+/*
  * schedule() is the main scheduler function.
+ */
+/**
+ * 调度函数。
  */
 asmlinkage void __sched schedule(void)
 {
+    /**
+	 * next指向被选中的进程，这个进程将取代当前进程在CPU上执行。
+	 * 如果系统中没有优先级高于当前进程，那么next会和current相等。不发生任何切换。
+	 */
+	/*
+	 * 判断是否切换要以最终的 prev != next 为准。即使没有更高优先级
+	 * 的任务，同 nice 的 CFS 任务也能因虚拟运行时间不同而轮流执行。
+	 * 若当前任务主动睡眠出队，甚至可能切换到优先级更低的任务。
+	 */
 	struct task_struct *prev, *next;
 	unsigned long *switch_count;
 	struct rq *rq;
 	int cpu;
 
 need_resched:
+	/* 每轮先禁止抢占再取 CPU 编号，防止定位本地 rq 时任务发生迁移。 */
 	preempt_disable();
 	cpu = smp_processor_id();
 	rq = cpu_rq(cpu);
+	/* 通知 RCU 到达调度边界。稍后可能仍选中 prev，此处还不能算一次切换。 */
 	rcu_note_context_switch(cpu);
 	prev = rq->curr;
 
 	schedule_debug(prev);
 
+	/* 清理上一轮为当前实体设置的高精度 tick，避免过期事件干扰新选择。 */
 	if (sched_feat(HRTICK))
 		hrtick_clear(rq);
 
+	/*
+	 * 关闭本地中断并锁住队列，使出队、选择任务及更新 curr 与并发唤醒互斥。
+	 */
 	raw_spin_lock_irq(&rq->lock);
 
+	/*
+	 * 默认选择非自愿切换计数器。下方若进入主动等待分支则改选 nvcsw，
+	 * 只有最终 prev != next 才通过这个指针增加一次计数。
+	 */
 	switch_count = &prev->nivcsw;
+	/*
+	 * 检查状态要放在锁内。若写者在读者调用 schedule() 前已将其唤醒，
+	 * 这里会看到 TASK_RUNNING（0），读者仍可参与选择。PREEMPT_ACTIVE
+	 * 标记抢占等重调度路径，防止把暂存的等待状态当成主动睡眠。
+	 */
 	if (prev->state && !(preempt_count() & PREEMPT_ACTIVE)) {
+		/*
+		 * 只有能打断当前等待类型的待处理信号才取消睡眠。恢复可运行
+		 * 状态后，具体如何向用户态报告中断仍由外层等待逻辑决定。
+		 */
 		if (unlikely(signal_pending_state(prev->state, prev))) {
 			prev->state = TASK_RUNNING;
 		} else {
@@ -4102,6 +4712,9 @@ need_resched:
 			 * ask workqueue whether it wants to wake up a
 			 * task to maintain concurrency.  If so, wake
 			 * up the task.
+			 *
+			 * 该 worker 可能是最后一个活跃线程。若仍有工作，
+			 * 工作队列可要求就地唤醒另一个 worker，维持处理能力。
 			 */
 			if (prev->flags & PF_WQ_WORKER) {
 				struct task_struct *to_wakeup;
@@ -4110,11 +4723,18 @@ need_resched:
 				if (to_wakeup)
 					try_to_wake_up_local(to_wakeup);
 			}
+			/*
+			 * DEQUEUE_SLEEP 让调度类区分睡眠与迁移。
+			 * 例如 CFS 在睡眠出队时保留原队列的虚拟时间基准。
+			 */
 			deactivate_task(rq, prev, DEQUEUE_SLEEP);
 
 			/*
 			 * If we are going to sleep and we have plugged IO queued, make
 			 * sure to submit it to avoid deadlocks.
+			 *
+			 * 若 I/O 请求还留在任务自己的 plug 中，先提交再睡眠，
+			 * 否则可能等不到完成。放开 rq 锁提交后要重新加锁。
 			 */
 			if (blk_needs_flush_plug(prev)) {
 				raw_spin_unlock(&rq->lock);
@@ -4125,27 +4745,45 @@ need_resched:
 		switch_count = &prev->nvcsw;
 	}
 
+	/*
+	 * 选择下一任务前先通知原调度类，例如实时类可尝试从其他 CPU 拉取任务。
+	 */
 	pre_schedule(rq, prev);
 
+	/* 本地没有可运行任务时，SMP 路径先尝试均衡，再决定是否运行 idle。 */
 	if (unlikely(!rq->nr_running))
 		idle_balance(cpu, rq);
 
+	/*
+	 * 先让 prev 所在的调度类结算上一段执行时间，再选择 next。
+	 * 如果 prev 仍可运行，它也可能在本轮立即被重新选中。
+	 */
 	put_prev_task(rq, prev);
 	next = pick_next_task(rq);
+	/* 本轮已处理原任务的调度请求，同时恢复后续常规时钟更新。 */
 	clear_tsk_need_resched(prev);
 	rq->skip_clock_update = 0;
 
+	/*
+	 * 只有选中其他任务才增加切换计数。先更新逻辑上的当前任务，
+	 * 真正的栈切换在 context_switch() 内部。相同时走下方直接解锁路径。
+	 */
 	if (likely(prev != next)) {
 		rq->nr_switches++;
 		rq->curr = next;
 		++*switch_count;
 
+		/*
+		 * 默认切换路径由切入方解锁，返回这里后不能再对原 rq 重复解锁。
+		 */
 		context_switch(rq, prev, next); /* unlocks the rq */
 		/*
 		 * The context switch have flipped the stack from under us
 		 * and restored the local variables which were saved when
 		 * this task called schedule() in the past. prev == current
 		 * is still correct, but it can be moved to another cpu/rq.
+		 *
+		 * 恢复本任务时可能已迁移到另一颗 CPU，后处理必须针对当前队列。
 		 */
 		cpu = smp_processor_id();
 		rq = cpu_rq(cpu);
@@ -4154,13 +4792,27 @@ need_resched:
 
 	post_schedule(rq);
 
+	/*
+	 * 这里先恢复抢占计数，再显式检查切换期间新出现的调度请求。
+	 * 若仍需重调度就在本函数内循环，避免递归进入调度器。
+	 */
 	preempt_enable_no_resched();
 	if (need_resched())
 		goto need_resched;
 }
+/*
+ * 启用模块支持时，将 schedule 的名称和地址登记到导出符号表。
+ * 展开为 __EXPORT_SYMBOL(schedule, "")，空后缀选中 __ksymtab 段。
+ */
 EXPORT_SYMBOL(schedule);
 
 #ifdef CONFIG_MUTEX_SPIN_ON_OWNER
+/*
+ * 互斥锁乐观自旋只在原持有者仍运行且自己无需重调度时继续。
+ * 持有者已切出时继续占用 CPU 等待通常没有收益。返回 1 只表示
+ * 可以重新尝试取得锁，所有权还要由互斥锁路径确认。
+ */
+
 /*
  * Look out! "owner" is an entirely speculative pointer
  * access and not reliable.
@@ -4231,6 +4883,11 @@ int mutex_spin_on_owner(struct mutex *lock, struct thread_info *owner)
 
 #ifdef CONFIG_PREEMPT
 /*
+ * 启用 CONFIG_PREEMPT 时，从恢复抢占的路径进入。若仍在禁止抢占
+ * 或关中断区间则推迟。PREEMPT_ACTIVE 与 schedule() 的睡眠判断配合。
+ */
+
+/*
  * this is the entry point to schedule() from in-kernel preemption
  * off of preempt_enable. Kernel preemptions off return from interrupt
  * occur there and call schedule directly.
@@ -4259,6 +4916,11 @@ asmlinkage void __sched notrace preempt_schedule(void)
 	} while (need_resched());
 }
 EXPORT_SYMBOL(preempt_schedule);
+
+/*
+ * 中断返回路径进入时本地中断仍关闭。调用 schedule() 前临时开启，
+ * 回来后再次关闭，保持返回路径要求的中断状态。
+ */
 
 /*
  * this is the entry point to schedule() from kernel preemption
@@ -4290,12 +4952,23 @@ asmlinkage void __sched preempt_schedule_irq(void)
 
 #endif /* CONFIG_PREEMPT */
 
+/*
+ * 默认等待项的 private 指向等待任务。把状态掩码和唤醒标志传给
+ * try_to_wake_up()，返回值决定是否消耗一个排他唤醒名额。
+ */
 int default_wake_function(wait_queue_t *curr, unsigned mode, int wake_flags,
 			  void *key)
 {
 	return try_to_wake_up(curr->private, mode, wake_flags);
 }
 EXPORT_SYMBOL(default_wake_function);
+
+/*
+ * 调用者持有等待队列锁，curr 在此处是等待项。不同等待项可用各自
+ * 的 func 过滤事件，回调还可能把自身摘链，所以先保存下一个节点。
+ * 只在排他项成功唤醒时扣减名额。非排他项不消耗名额，初值为 0
+ * 表示不限制排他唤醒数。达到正数限额后立即结束遍历。
+ */
 
 /*
  * The core wakeup function. Non-exclusive wakeups (nr_exclusive == 0) just
@@ -4320,6 +4993,11 @@ static void __wake_up_common(wait_queue_head_t *q, unsigned int mode,
 	}
 }
 
+/*
+ * q->lock 保护等待项链表。真正改变任务的入队状态还要由唤醒路径
+ * 获取相应的运行队列锁。等待队列和 CPU 运行队列承担不同职责。
+ */
+
 /**
  * __wake_up - wake up threads blocked on a waitqueue.
  * @q: the waitqueue
@@ -4341,6 +5019,8 @@ void __wake_up(wait_queue_head_t *q, unsigned int mode,
 }
 EXPORT_SYMBOL(__wake_up);
 
+/* 已持有等待队列锁的调用者使用此入口，避免递归加锁。 */
+
 /*
  * Same as __wake_up but called with the spinlock in wait_queue_head_t held.
  */
@@ -4355,6 +5035,12 @@ void __wake_up_locked_key(wait_queue_head_t *q, unsigned int mode, void *key)
 	__wake_up_common(q, mode, 1, 0, key);
 }
 EXPORT_SYMBOL_GPL(__wake_up_locked_key);
+
+/*
+ * 管道的 wake_up_interruptible_sync_poll() 会到这里。key 携带
+ * 可读或可写等事件信息，WF_SYNC 提示唤醒者预计很快让出 CPU，
+ * 便于调度类考虑局部性。它不保证被唤醒者马上运行或一定留在本核。
+ */
 
 /**
  * __wake_up_sync_key - wake up threads blocked on a waitqueue.
@@ -4400,6 +5086,11 @@ void __wake_up_sync(wait_queue_head_t *q, unsigned int mode, int nr_exclusive)
 }
 EXPORT_SYMBOL_GPL(__wake_up_sync);	/* For internal use only */
 
+/*
+ * 完成量把通知记录在 done 中，再尝试唤醒一个排他等待者。即使
+ * 先调用 complete()、后开始等待，也能消费已经积累的这次完成。
+ */
+
 /**
  * complete: - signals a single thread waiting on this completion
  * @x:  holds the state of this particular completion
@@ -4423,6 +5114,11 @@ void complete(struct completion *x)
 }
 EXPORT_SYMBOL(complete);
 
+/*
+ * 增加很大的完成计数并唤醒所有等待者。后续等待也可能立即成功，
+ * 复用对象前要确保旧等待者已退出，再按接口要求重新初始化。
+ */
+
 /**
  * complete_all: - signals all threads waiting on this completion
  * @x:  holds the state of this particular completion
@@ -4443,6 +5139,10 @@ void complete_all(struct completion *x)
 }
 EXPORT_SYMBOL(complete_all);
 
+/*
+ * 在等待队列锁内检查完成计数。没有可用计数才登记栈上的排他项。
+ * 每次被唤醒后重新检查 done，防止仅因提前返回就误判工作已经完成。
+ */
 static inline long __sched
 do_wait_for_common(struct completion *x, long timeout, int state)
 {
@@ -4455,19 +5155,34 @@ do_wait_for_common(struct completion *x, long timeout, int state)
 				timeout = -ERESTARTSYS;
 				break;
 			}
+			/*
+			 * 持锁设置睡眠状态，再解锁并调度。完成方也用这把锁，
+			 * 避免在检查条件和登记等待之间漏掉通知。
+			 */
 			__set_current_state(state);
 			spin_unlock_irq(&x->wait.lock);
 			timeout = schedule_timeout(timeout);
 			spin_lock_irq(&x->wait.lock);
 		} while (!x->done && timeout);
+		/*
+		 * 先将栈上的等待项摘链，保证返回后没有队列节点引用这段栈空间。
+		 */
 		__remove_wait_queue(&x->wait, &wait);
 		if (!x->done)
 			return timeout;
 	}
+	/*
+	 * 成功消费一次完成。若刚好在超时边界完成，返回值至少为 1，
+	 * 将 0 保留给确实超时且没有收到完成通知的情形。
+	 */
 	x->done--;
 	return timeout ?: 1;
 }
 
+/*
+ * 调用者要处于允许睡眠的上下文。外层统一加锁，内层在真正调度
+ * 之前释放这把锁，返回前再取回。
+ */
 static long __sched
 wait_for_common(struct completion *x, long timeout, int state)
 {
@@ -4478,6 +5193,8 @@ wait_for_common(struct completion *x, long timeout, int state)
 	spin_unlock_irq(&x->wait.lock);
 	return timeout;
 }
+
+/* 不可中断地等待完成。MAX_SCHEDULE_TIMEOUT 让底层不设置到期时间。 */
 
 /**
  * wait_for_completion: - waits for completion of a task
@@ -4495,6 +5212,8 @@ void __sched wait_for_completion(struct completion *x)
 }
 EXPORT_SYMBOL(wait_for_completion);
 
+/* timeout 按 jiffy 传递。返回 0 表示超时，正数表示成功且带剩余时间。 */
+
 /**
  * wait_for_completion_timeout: - waits for completion of a task (w/timeout)
  * @x:  holds the state of this particular completion
@@ -4510,6 +5229,8 @@ wait_for_completion_timeout(struct completion *x, unsigned long timeout)
 	return wait_for_common(x, timeout, TASK_UNINTERRUPTIBLE);
 }
 EXPORT_SYMBOL(wait_for_completion_timeout);
+
+/* 可中断等待把成功转换为 0，保留信号打断产生的负错误码。 */
 
 /**
  * wait_for_completion_interruptible: - waits for completion of a task (w/intr)
@@ -4527,6 +5248,8 @@ int __sched wait_for_completion_interruptible(struct completion *x)
 }
 EXPORT_SYMBOL(wait_for_completion_interruptible);
 
+/* 同时支持中断和超时，调用者要区分负错误码、0 和正的剩余时间。 */
+
 /**
  * wait_for_completion_interruptible_timeout: - waits for completion (w/(to,intr))
  * @x:  holds the state of this particular completion
@@ -4542,6 +5265,8 @@ wait_for_completion_interruptible_timeout(struct completion *x,
 	return wait_for_common(x, timeout, TASK_INTERRUPTIBLE);
 }
 EXPORT_SYMBOL(wait_for_completion_interruptible_timeout);
+
+/* TASK_KILLABLE 允许致命信号打断等待，普通待处理信号通常不会唤醒它。 */
 
 /**
  * wait_for_completion_killable: - waits for completion of a task (killable)
@@ -4576,6 +5301,8 @@ wait_for_completion_killable_timeout(struct completion *x,
 }
 EXPORT_SYMBOL(wait_for_completion_killable_timeout);
 
+/* 非阻塞尝试。成功时已经消费一次完成，失败时不登记等待项。 */
+
 /**
  *	try_wait_for_completion - try to decrement a completion without blocking
  *	@x:	completion structure
@@ -4603,6 +5330,8 @@ bool try_wait_for_completion(struct completion *x)
 }
 EXPORT_SYMBOL(try_wait_for_completion);
 
+/* 查询完成状态而不扣减 done。其他线程随后仍可能消费这次完成。 */
+
 /**
  *	completion_done - Test to see if a completion has any waiters
  *	@x:	completion structure
@@ -4624,6 +5353,11 @@ bool completion_done(struct completion *x)
 }
 EXPORT_SYMBOL(completion_done);
 
+/*
+ * 旧式 sleep_on 系列只负责挂队和睡眠，接口中没有等待条件。
+ * 若调用者先检查条件再来登记，中间可能已经发生唤醒。阅读新代码时
+ * 可对照 wait_event 系列如何在登记后复查条件。
+ */
 static long __sched
 sleep_on_common(wait_queue_head_t *q, int state, long timeout)
 {
@@ -4673,6 +5407,12 @@ EXPORT_SYMBOL(sleep_on_timeout);
 #ifdef CONFIG_RT_MUTEXES
 
 /*
+ * 实时互斥锁通过优先级继承缓解优先级反转。持锁者的有效优先级
+ * 可临时升到实时范围，撤销提升时也可能回到公平类。这里改变 p->prio
+ * 和调度类，保留原策略及 normal_prio 作为恢复依据。
+ */
+
+/*
  * rt_mutex_setprio - set the current priority of a task
  * @p: task
  * @prio: prio value (kernel-internal form)
@@ -4698,6 +5438,10 @@ void rt_mutex_setprio(struct task_struct *p, int prio)
 	prev_class = p->sched_class;
 	on_rq = p->se.on_rq;
 	running = task_current(rq, p);
+	/*
+	 * 先在旧类下撤销队列和当前任务记账，再用新类恢复相应状态。
+	 * on_rq 与 running 分开保存，因为正在运行的任务也可能参与队列记账。
+	 */
 	if (on_rq)
 		dequeue_task(rq, p, 0);
 	if (running)
@@ -4713,6 +5457,7 @@ void rt_mutex_setprio(struct task_struct *p, int prio)
 	if (running)
 		p->sched_class->set_curr_task(rq);
 	if (on_rq)
+		/* 内部优先级数值变大代表降级。此时请求在新优先级的队首入队。 */
 		enqueue_task(rq, p, oldprio < prio ? ENQUEUE_HEAD : 0);
 
 	check_class_changed(rq, p, prev_class, oldprio);
@@ -4721,6 +5466,11 @@ void rt_mutex_setprio(struct task_struct *p, int prio)
 
 #endif
 
+/*
+ * 调整 nice 会改变静态优先级。实时策略只保存新值，当前实时优先级
+ * 仍由实时参数决定。已入队的普通任务先按旧权重出队，
+ * 再以新权重入队，确保队列总权重正确。
+ */
 void set_user_nice(struct task_struct *p, long nice)
 {
 	int old_prio, delta, on_rq;
@@ -4752,6 +5502,7 @@ void set_user_nice(struct task_struct *p, long nice)
 	set_load_weight(p);
 	old_prio = p->prio;
 	p->prio = effective_prio(p);
+	/* 负差值表示优先级提高。若变低的恰是运行者，也要给其他任务竞争机会。 */
 	delta = p->prio - old_prio;
 
 	if (on_rq) {
@@ -4768,6 +5519,8 @@ out_unlock:
 }
 EXPORT_SYMBOL(set_user_nice);
 
+/* 将 nice 反向映射到资源限制范围。负 nice 对应更高的 RLIMIT_NICE 要求。 */
+
 /*
  * can_nice - check if a task can reduce its nice value
  * @p: task
@@ -4783,6 +5536,11 @@ int can_nice(const struct task_struct *p, const int nice)
 }
 
 #ifdef __ARCH_WANT_SYS_NICE
+
+/*
+ * nice 系统调用接收相对增量。先限制增量和最终 nice 的范围，
+ * 再检查提高优先级所需的权限，最终调用 set_user_nice()。
+ */
 
 /*
  * sys_nice - change the priority of the current process.
@@ -4824,6 +5582,8 @@ SYSCALL_DEFINE1(nice, int, increment)
 
 #endif
 
+/* 按 p->prio - MAX_RT_PRIO 返回用户可见值。普通任务 nice 0 通常为 20。 */
+
 /**
  * task_prio - return the priority value of a given task.
  * @p: the task in question.
@@ -4847,6 +5607,8 @@ int task_nice(const struct task_struct *p)
 }
 EXPORT_SYMBOL(task_nice);
 
+/* 判断该 CPU 当前是否正在运行自己的空闲线程，结果只是这一刻的观察。 */
+
 /**
  * idle_cpu - is a given cpu idle currently?
  * @cpu: the processor in question.
@@ -4865,6 +5627,8 @@ struct task_struct *idle_task(int cpu)
 	return cpu_rq(cpu)->idle;
 }
 
+/* 系统调用中 pid 为 0 表示调用者自己，非零时按可见的 PID 查任务。 */
+
 /**
  * find_process_by_pid - find a process with a matching PID value.
  * @pid: the pid in question.
@@ -4875,6 +5639,10 @@ static struct task_struct *find_process_by_pid(pid_t pid)
 }
 
 /* Actually do priority change: must hold rq lock. */
+/*
+ * 调用前任务必须已出队。先根据策略和参数计算 normal_prio，
+ * 再结合互斥锁的优先级继承计算有效 prio，最后选择调度类和权重。
+ */
 static void
 __setscheduler(struct rq *rq, struct task_struct *p, int policy, int prio)
 {
@@ -4911,6 +5679,11 @@ static bool check_same_owner(struct task_struct *p)
 	return match;
 }
 
+/*
+ * 设置调度策略的公共实现。先校验策略、参数和访问权限，再同时
+ * 保护优先级继承状态和运行队列，最后按新策略重建原来的排队状态。
+ * 参数 user 决定是否执行用户请求相关检查，内核内部调用仍需合法参数。
+ */
 static int __sched_setscheduler(struct task_struct *p, int policy,
 				const struct sched_param *param, bool user)
 {
@@ -4924,6 +5697,7 @@ static int __sched_setscheduler(struct task_struct *p, int policy,
 	BUG_ON(in_interrupt());
 recheck:
 	/* double check policy once rq lock held */
+	/* 负值表示只改参数，沿用已有策略。先保存快照，稍后取得锁后复核。 */
 	if (policy < 0) {
 		reset_on_fork = p->sched_reset_on_fork;
 		policy = oldpolicy = p->policy;
@@ -4946,11 +5720,14 @@ recheck:
 	    (p->mm && param->sched_priority > MAX_USER_RT_PRIO-1) ||
 	    (!p->mm && param->sched_priority > MAX_RT_PRIO-1))
 		return -EINVAL;
+	/* FIFO 和 RR 需要非零实时优先级，普通、批处理和低权重策略要求为 0。 */
 	if (rt_policy(policy) != (param->sched_priority != 0))
 		return -EINVAL;
 
 	/*
 	 * Allow unprivileged RT tasks to decrease priority:
+	 *
+	 * 没有 CAP_SYS_NICE 时还要考虑实时上限、任务归属和继承限制。
 	 */
 	if (user && !capable(CAP_SYS_NICE)) {
 		if (rt_policy(policy)) {
@@ -4994,6 +5771,8 @@ recheck:
 	/*
 	 * make sure no PI-waiters arrive (or leave) while we are
 	 * changing the priority of the task:
+	 *
+	 * 先持有 p->pi_lock，再取得任务 rq 锁。关本地中断的状态由外层保存。
 	 */
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
 	/*
@@ -5039,12 +5818,17 @@ recheck:
 #endif
 
 	/* recheck policy now with rq lock held */
+	/* 若只想调整参数而策略已被其他线程改变，释放两把锁后重新校验。 */
 	if (unlikely(oldpolicy != -1 && oldpolicy != p->policy)) {
 		policy = oldpolicy = -1;
 		__task_rq_unlock(rq);
 		raw_spin_unlock_irqrestore(&p->pi_lock, flags);
 		goto recheck;
 	}
+	/*
+	 * 区分正在执行、排队等待与睡眠中的任务。只恢复原来已有的状态，
+	 * 防止一次策略调整把正在等待其他条件的任务意外唤醒。
+	 */
 	on_rq = p->se.on_rq;
 	running = task_current(rq, p);
 	if (on_rq)
@@ -5067,6 +5851,7 @@ recheck:
 	__task_rq_unlock(rq);
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
 
+	/* 释放调度相关锁后，再沿实时互斥锁依赖关系调整优先级继承。 */
 	rt_mutex_adjust_pi(p);
 
 	return 0;
@@ -5104,6 +5889,7 @@ int sched_setscheduler_nocheck(struct task_struct *p, int policy,
 	return __sched_setscheduler(p, policy, param, false);
 }
 
+/* 把用户参数复制到内核栈，再在 RCU 读侧区间查找并操作目标任务。 */
 static int
 do_sched_setscheduler(pid_t pid, int policy, struct sched_param __user *param)
 {
@@ -5141,6 +5927,8 @@ SYSCALL_DEFINE3(sched_setscheduler, pid_t, pid, int, policy,
 
 	return do_sched_setscheduler(pid, policy, param);
 }
+
+/* 传入负的策略哨兵，表示只设置调度参数，策略由公共实现重新读取。 */
 
 /**
  * sys_sched_setparam - set/change the RT priority of a thread
@@ -5216,6 +6004,11 @@ out_unlock:
 	return retval;
 }
 
+/*
+ * 设置亲和性限制的是任务允许使用的 CPU 集合。实际生效范围还受
+ * cpuset 和 CPU 活跃状态约束。若原 CPU 不再可用，迁移工作在
+ * set_cpus_allowed_ptr() 及其后续路径中完成。
+ */
 long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 {
 	cpumask_var_t cpus_allowed, new_mask;
@@ -5233,6 +6026,7 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 	}
 
 	/* Prevent p going away */
+	/* 跨出 RCU 读区后还要分配掩码和执行可能睡眠的操作，先持有任务引用。 */
 	get_task_struct(p);
 	rcu_read_unlock();
 
@@ -5252,6 +6046,10 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 	if (retval)
 		goto out_unlock;
 
+	/*
+	 * 首次尝试取用户请求与 cpuset 的交集。若生效后发现 cpuset 并发
+	 * 收窄，本版本会复制最新的 cpuset 允许集合再试一次。
+	 */
 	cpuset_cpus_allowed(p, cpus_allowed);
 	cpumask_and(new_mask, in_mask, cpus_allowed);
 again:
@@ -5279,6 +6077,7 @@ out_put_task:
 	return retval;
 }
 
+/* 用户掩码较短时先清零未覆盖的高位，较长时只复制内核能表示的部分。 */
 static int get_user_cpu_mask(unsigned long __user *user_mask_ptr, unsigned len,
 			     struct cpumask *new_mask)
 {
@@ -5312,6 +6111,10 @@ SYSCALL_DEFINE3(sched_setaffinity, pid_t, pid, unsigned int, len,
 	return retval;
 }
 
+/*
+ * 读取时在队列锁下取允许集合与在线 CPU 集合的交集。结果说明
+ * 任务可以在哪里运行，无法证明它在采样期间实际使用过哪些 CPU。
+ */
 long sched_getaffinity(pid_t pid, struct cpumask *mask)
 {
 	struct task_struct *p;
@@ -5341,6 +6144,8 @@ out_unlock:
 
 	return retval;
 }
+
+/* 检查用户缓冲区的位数和字长对齐。该系统调用成功时返回复制的字节数。 */
 
 /**
  * sys_sched_getaffinity - get the cpu affinity of a process
@@ -5375,6 +6180,11 @@ SYSCALL_DEFINE3(sched_getaffinity, pid_t, pid, unsigned int, len,
 
 	return ret;
 }
+
+/*
+ * 主动让出 CPU。先让当前调度类调整本任务参与竞争的方式，再释放
+ * 队列锁并调用 schedule()。如果仍选中自己，就不会发生上下文切换。
+ */
 
 /**
  * sys_sched_yield - yield the current processor to other threads.
@@ -5415,6 +6225,10 @@ static void __cond_resched(void)
 	sub_preempt_count(PREEMPT_ACTIVE);
 }
 
+/*
+ * 自愿调度点允许较长的内核路径在安全位置响应重调度请求。
+ * 返回 1 表示执行过调度流程，是否切换任务仍取决于 schedule() 的选择结果。
+ */
 int __sched _cond_resched(void)
 {
 	if (should_resched()) {
@@ -5424,6 +6238,11 @@ int __sched _cond_resched(void)
 	return 0;
 }
 EXPORT_SYMBOL(_cond_resched);
+
+/*
+ * 处理锁竞争或重调度请求时可以临时解锁，返回前重新加锁。
+ * 返回 1 时调用者要重新检查由这把锁保护的条件，即使只做过 cpu_relax()。
+ */
 
 /*
  * __cond_resched_lock() - if a reschedule is pending, drop the given lock,
@@ -5479,6 +6298,12 @@ void __sched yield(void)
 	sys_sched_yield();
 }
 EXPORT_SYMBOL(yield);
+
+/*
+ * 定向让出只对支持该回调的同类任务尝试。先锁住两端队列并复核
+ * 目标没有迁移，再排除已在执行或正在睡眠的目标。成功表示调度类
+ * 接受了提示，目标仍需经过正常的任务选择流程。
+ */
 
 /**
  * yield_to - yield the current processor to another thread in
@@ -5542,6 +6367,12 @@ out:
 EXPORT_SYMBOL_GPL(yield_to);
 
 /*
+ * I/O 等待的状态由调用方设置。这里开始延迟统计、增加等待计数，
+ * 提交当前积攒的块请求，设置 in_iowait 并调度。恢复后即使换了 CPU，
+ * 仍要从先前增加计数的那个 rq 中扣回，保持计数配对。
+ */
+
+/*
  * This task is about to go to sleep on IO. Increment rq->nr_iowait so
  * that process accounting knows that this is a task in IO wait state.
  */
@@ -5560,6 +6391,7 @@ void __sched io_schedule(void)
 }
 EXPORT_SYMBOL(io_schedule);
 
+/* 带超时版本具有相同的记账边界，返回 schedule_timeout() 的剩余时间。 */
 long __sched io_schedule_timeout(long timeout)
 {
 	struct rq *rq = raw_rq();
@@ -5625,6 +6457,8 @@ SYSCALL_DEFINE1(sched_get_priority_min, int, policy)
 	return ret;
 }
 
+/* 时间片查询由目标任务的调度类回答，公共层负责把 jiffy 转成 timespec。 */
+
 /**
  * sys_sched_rr_get_interval - return the default timeslice of a process.
  * @pid: pid of the process.
@@ -5672,6 +6506,7 @@ out_unlock:
 
 static const char stat_nam[] = TASK_STATE_TO_CHAR_STR;
 
+/* 打印单个任务的状态和栈信息。诊断阻塞时应结合状态及调用栈判断等待点。 */
 void sched_show_task(struct task_struct *p)
 {
 	unsigned long free = 0;
@@ -5701,6 +6536,7 @@ void sched_show_task(struct task_struct *p)
 	show_stack(p, NULL);
 }
 
+/* 遍历任务并按状态位筛选。传 0 表示不过滤，不能用 0 只筛 TASK_RUNNING。 */
 void show_state_filter(unsigned long state_filter)
 {
 	struct task_struct *g, *p;
@@ -5736,10 +6572,17 @@ void show_state_filter(unsigned long state_filter)
 		debug_show_all_locks();
 }
 
+/* 启动 CPU 的初始任务在 rest_init() 中切回空闲类，准备第一次调度。 */
 void __cpuinit init_idle_bootup_task(struct task_struct *idle)
 {
 	idle->sched_class = &idle_sched_class;
 }
+
+/*
+ * 将空闲任务固定在对应 CPU 上，初始化其调度字段，并令 rq->curr
+ * 和 rq->idle 同时指向它。此处直接建立初始状态，无需像普通新任务
+ * 那样调用 activate_task() 增加可运行计数。
+ */
 
 /**
  * init_idle - set up an idle thread for a given CPU
@@ -5804,6 +6647,11 @@ void __cpuinit init_idle(struct task_struct *idle, int cpu)
 cpumask_var_t nohz_cpu_mask;
 
 /*
+ * 根据在线 CPU 数量缩放 CFS 参数，参与计算的 CPU 数最多为 8。
+ * 例如 4 个在线 CPU 在固定、线性和对数模式下的因子分别为 1、4、3。
+ */
+
+/*
  * Increase the granularity value when there are more CPUs,
  * because with more CPUs the 'effective latency' as visible
  * to users decreases. But the relationship is not linear,
@@ -5833,6 +6681,7 @@ static int get_update_sysctl_factor(void)
 	return factor;
 }
 
+/* 用归一化参数重新计算实际粒度和延迟，避免重复缩放上一次的结果。 */
 static void update_sysctl(void)
 {
 	unsigned int factor = get_update_sysctl_factor();
@@ -5866,6 +6715,12 @@ static inline void sched_init_granularity(void)
  */
 
 /*
+ * 更改任务的 CPU 亲和性。唤醒过程中可能临时放开队列锁，因此
+ * 先等待 TASK_WAKING 结束，再加锁复查。需要主动迁移时本函数
+ * 可能等待源 CPU 响应，调用环境必须允许睡眠。
+ */
+
+/*
  * Change a given task's CPU affinity. Migrate the thread to a
  * proper CPU and schedule it away if the CPU it's executing on
  * is removed from the allowed bitmask.
@@ -5894,6 +6749,7 @@ again:
 		goto again;
 	}
 
+	/* 新掩码至少要包含一个活跃 CPU，否则任务将没有可用的执行位置。 */
 	if (!cpumask_intersects(new_mask, cpu_active_mask)) {
 		ret = -EINVAL;
 		goto out;
@@ -5905,6 +6761,7 @@ again:
 		goto out;
 	}
 
+	/* 实时类还要维护可迁移任务等统计，允许它通过回调更新亲和性。 */
 	if (p->sched_class->set_cpus_allowed)
 		p->sched_class->set_cpus_allowed(p, new_mask);
 	else {
@@ -5920,6 +6777,9 @@ again:
 	if (migrate_task(p, rq)) {
 		struct migration_arg arg = { p, dest_cpu };
 		/* Need help from migration thread: drop lock and wait. */
+		/*
+		 * 先释放 rq 锁再等待源 CPU 执行回调。回调还需获取两端队列锁。
+		 */
 		task_rq_unlock(rq, &flags);
 		stop_one_cpu(cpu_of(rq), migration_cpu_stop, &arg);
 		tlb_migrate_finish(p->mm);
@@ -5931,6 +6791,12 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(set_cpus_allowed_ptr);
+
+/*
+ * 迁移发生在选好目标之后，期间 CPU 或任务状态可能改变。加锁后
+ * 若任务已离开源 CPU 就无需再搬，若目标已不在允许集合则报告失败。
+ * 返回 1 表示源端迁移请求已处理，并不保证任务此刻仍在指定目标上。
+ */
 
 /*
  * Move (not current) task off this cpu, onto dest cpu. We're doing
@@ -5965,6 +6831,9 @@ static int __migrate_task(struct task_struct *p, int src_cpu, int dest_cpu)
 	/*
 	 * If we're not on a rq, the next wake-up will ensure we're
 	 * placed properly.
+	 *
+	 * 在两把锁保护下完成源端出队、改变归属、目标端入队和抢占检查。
+	 * 若此时已睡眠，交给将来的唤醒路径选址，不在这里强行激活。
 	 */
 	if (p->se.on_rq) {
 		deactivate_task(rq_src, p, 0);
@@ -5978,6 +6847,11 @@ fail:
 	double_rq_unlock(rq_src, rq_dest);
 	return ret;
 }
+
+/*
+ * 停止线程在源 CPU 上运行，原先占用该 CPU 的目标任务已经让出处理器。
+ * 关闭本地中断后才能按 double_rq_lock() 的约定获取两端队列锁。
+ */
 
 /*
  * migration_cpu_stop - this will be executed by a highprio stopper thread
@@ -6000,6 +6874,8 @@ static int migration_cpu_stop(void *data)
 
 #ifdef CONFIG_HOTPLUG_CPU
 
+/* CPU 下线时空闲线程结束对地址空间的借用，必要时先切到 init_mm。 */
+
 /*
  * Ensures that the idle task is using init_mm right before its cpu goes
  * offline.
@@ -6016,6 +6892,11 @@ void idle_task_exit(void)
 }
 
 /*
+ * 把下线队列的不可中断计数并到一个活跃队列中。该操作只转移
+ * 统计量，睡眠任务本身要等到唤醒时才重新选择可用 CPU。
+ */
+
+/*
  * While a dead CPU has no uninterruptible tasks queued at this point,
  * it might still have a nonzero ->nr_uninterruptible counter, because
  * for performance reasons the counter is not stricly tracking tasks to
@@ -6030,6 +6911,8 @@ static void migrate_nr_uninterruptible(struct rq *rq_src)
 	rq_src->nr_uninterruptible = 0;
 }
 
+/* 从全局负载输入中扣除下线 CPU 上次上报的贡献，避免长期残留。 */
+
 /*
  * remove the tasks which were accounted by rq from calc_load_tasks.
  */
@@ -6038,6 +6921,11 @@ static void calc_global_load_remove(struct rq *rq)
 	atomic_long_sub(rq->calc_load_active, &calc_load_tasks);
 	rq->calc_load_active = 0;
 }
+
+/*
+ * CPU 下线时清空其队列。停止线程负责执行迁移，暂时将其从
+ * 候选者中排除，直到队列中只剩执行迁移的线程。
+ */
 
 /*
  * Migrate all tasks from the rq, sleeping tasks will be migrated by
@@ -6074,6 +6962,7 @@ static void migrate_tasks(unsigned int dead_cpu)
 
 		next = pick_next_task(rq);
 		BUG_ON(!next);
+		/* 先选出迁移对象，再用 put_prev_task 撤销选中状态。 */
 		next->sched_class->put_prev_task(rq, next);
 
 		/* Find suitable destination for @next, with force if needed. */
@@ -6150,6 +7039,10 @@ set_table_entry(struct ctl_table *entry,
 	entry->proc_handler = proc_handler;
 }
 
+/*
+ * 调试接口把均衡间隔、负载索引等参数关联到具体调度域的字段。
+ * 读写这些参数时要区分 CPU 编号与它所在的调度域层次。
+ */
 static struct ctl_table *
 sd_alloc_ctl_domain_table(struct sched_domain *sd)
 {
@@ -6188,6 +7081,7 @@ sd_alloc_ctl_domain_table(struct sched_domain *sd)
 	return table;
 }
 
+/* 沿本 CPU 的调度域链生成分层控制表，供逐级检查均衡参数。 */
 static ctl_table *sd_alloc_ctl_cpu_table(int cpu)
 {
 	struct ctl_table *entry, *table;
@@ -6214,6 +7108,7 @@ static ctl_table *sd_alloc_ctl_cpu_table(int cpu)
 }
 
 static struct ctl_table_header *sd_sysctl_header;
+/* 将各 CPU 的控制表注册到 sysctl，重建拓扑时须同步处理这些引用。 */
 static void register_sched_domain_sysctl(void)
 {
 	int i, cpu_num = num_possible_cpus();
@@ -6256,6 +7151,7 @@ static void unregister_sched_domain_sysctl(void)
 }
 #endif
 
+/* 将队列标记为在线并通知各调度类，允许它们维护自己的跨 CPU 状态。 */
 static void set_rq_online(struct rq *rq)
 {
 	if (!rq->online) {
@@ -6271,6 +7167,7 @@ static void set_rq_online(struct rq *rq)
 	}
 }
 
+/* 离线前给各调度类清理机会，再从根域的在线集合中移除该 CPU。 */
 static void set_rq_offline(struct rq *rq)
 {
 	if (rq->online) {
@@ -6285,6 +7182,12 @@ static void set_rq_offline(struct rq *rq)
 		rq->online = 0;
 	}
 }
+
+/*
+ * CPU 热插拔通知将运行队列变化拆成多个阶段。上线前对齐负载
+ * 采样时间，上线后通知调度类，下线的 CPU_DYING 阶段迁走任务、
+ * 转移不可中断计数并撤销旧的全局负载贡献。
+ */
 
 /*
  * migration_call - callback that gets triggered when a CPU is added.
@@ -6347,6 +7250,10 @@ static struct notifier_block __cpuinitdata migration_notifier = {
 	.priority = CPU_PRI_MIGRATION,
 };
 
+/*
+ * cpu_active_mask 表示允许参与任务放置的 CPU。下线准备阶段先
+ * 清除此位，若下线失败则恢复。活跃掩码与在线掩码在过渡期可以不同。
+ */
 static int __cpuinit sched_cpu_active(struct notifier_block *nfb,
 				      unsigned long action, void *hcpu)
 {
@@ -6372,6 +7279,7 @@ static int __cpuinit sched_cpu_inactive(struct notifier_block *nfb,
 	}
 }
 
+/* 注册通知器时启动 CPU 已经运行，先手工补做它的准备和上线步骤。 */
 static int __init migration_init(void)
 {
 	void *cpu = (void *)(long)smp_processor_id();
@@ -6406,6 +7314,10 @@ static int __init sched_domain_debug_setup(char *str)
 }
 early_param("sched_debug", sched_domain_debug_setup);
 
+/*
+ * 调试检查可用来理解拓扑约束。同一层各组的 CPU 集合不能重复，
+ * 合起来应覆盖整个域。每个子域的范围都应当包含在父域中。
+ */
 static int sched_domain_debug_one(struct sched_domain *sd, int cpu, int level,
 				  struct cpumask *groupmask)
 {
@@ -6521,6 +7433,10 @@ static void sched_domain_debug(struct sched_domain *sd, int cpu)
 # define sched_domain_debug(sd, cpu) do { } while (0)
 #endif /* CONFIG_SCHED_DEBUG */
 
+/*
+ * 判断一层调度域是否有保留价值。只含一个 CPU 时无处均衡，
+ * 只有一个组时还要看是否存在唤醒亲和性等不依赖跨组比较的功能。
+ */
 static int sd_degenerate(struct sched_domain *sd)
 {
 	if (cpumask_weight(sched_domain_span(sd)) == 1)
@@ -6544,6 +7460,10 @@ static int sd_degenerate(struct sched_domain *sd)
 	return 1;
 }
 
+/*
+ * 父子域覆盖同一集合时，还要比较有效标志。父域若额外提供某项
+ * 策略，直接删除它可能改变均衡行为。
+ */
 static int
 sd_parent_degenerate(struct sched_domain *sd, struct sched_domain *parent)
 {
@@ -6572,6 +7492,7 @@ sd_parent_degenerate(struct sched_domain *sd, struct sched_domain *parent)
 	return 1;
 }
 
+/* 先等待可能仍持有旧引用的调度读侧区间结束，再释放根域的数据。 */
 static void free_rootdomain(struct root_domain *rd)
 {
 	synchronize_sched();
@@ -6584,6 +7505,10 @@ static void free_rootdomain(struct root_domain *rd)
 	kfree(rd);
 }
 
+/*
+ * 切换 rq 所属的根域。在队列锁内维护新旧域的成员掩码、上线信息
+ * 和引用计数。旧域最后一个引用消失后，放锁再等待并回收。
+ */
 static void rq_attach_root(struct rq *rq, struct root_domain *rd)
 {
 	struct root_domain *old_rd = NULL;
@@ -6621,6 +7546,10 @@ static void rq_attach_root(struct rq *rq, struct root_domain *rd)
 		free_rootdomain(old_rd);
 }
 
+/*
+ * 根域为成员集合、在线集合及实时过载状态分配独立掩码。
+ * 初始化失败时要按已经完成的步骤释放资源。
+ */
 static int init_rootdomain(struct root_domain *rd)
 {
 	memset(rd, 0, sizeof(*rd));
@@ -6646,6 +7575,7 @@ out:
 	return -ENOMEM;
 }
 
+/* 默认根域使用静态存储，保留一个额外引用，供尚未建立拓扑的队列使用。 */
 static void init_defrootdomain(void)
 {
 	init_rootdomain(&def_root_domain);
@@ -6668,6 +7598,11 @@ static struct root_domain *alloc_rootdomain(void)
 
 	return rd;
 }
+
+/*
+ * 为一个 CPU 安装均衡域链。先算出每层覆盖的 CPU 数并裁掉冗余层，
+ * 再关联共享根域，用 RCU 发布最内层 sd。读者可沿 parent 逐层扩大范围。
+ */
 
 /*
  * Attach the domain 'sd' to 'cpu' as its base domain. Callers must
@@ -6712,6 +7647,10 @@ cpu_attach_domain(struct sched_domain *sd, struct root_domain *rd, int cpu)
 static cpumask_var_t cpu_isolated_map;
 
 /* Setup the mask of cpus configured for isolated domains */
+/*
+ * 解析启动参数 isolcpus，构建默认调度域时排除这些 CPU。该掩码
+ * 影响自动负载均衡，不能据此推断这些 CPU 上绝对没有任务执行。
+ */
 static int __init isolated_cpu_setup(char *str)
 {
 	alloc_bootmem_cpumask_var(&cpu_isolated_map);
@@ -6720,6 +7659,12 @@ static int __init isolated_cpu_setup(char *str)
 }
 
 __setup("isolcpus=", isolated_cpu_setup);
+
+/*
+ * 在本层 span 内按 group_fn 返回的编号给 CPU 分组。用 covered
+ * 跳过已归组成员，最后将各组连成环。均衡代码可以从本地组出发
+ * 遍历同层的其他组，比较负载和处理能力。
+ */
 
 /*
  * init_sched_build_groups takes the cpumask we wish to span, and a pointer
@@ -6775,6 +7720,11 @@ init_sched_build_groups(const struct cpumask *span,
 
 #ifdef CONFIG_NUMA
 
+/*
+ * 在有 CPU 且尚未选用的 NUMA 节点中，优先选择与当前节点距离
+ * 较小者。used_nodes 让下一轮可以继续纳入其他节点。
+ */
+
 /**
  * find_next_best_node - find the next node to include in a sched_domain
  * @node: node whose sched_domain we're building
@@ -6814,6 +7764,8 @@ static int find_next_best_node(int node, nodemask_t *used_nodes)
 	node_set(best_node, *used_nodes);
 	return best_node;
 }
+
+/* 先纳入本节点，然后按距离扩展 NUMA 调度域，限制跨节点搜索范围。 */
 
 /**
  * sched_domain_node_span - get a cpumask for a node's sched_domain
@@ -6861,6 +7813,10 @@ struct static_sched_domain {
 	DECLARE_BITMAP(span, CONFIG_NR_CPUS);
 };
 
+/*
+ * 一次构造调度域所用的临时掩码、组指针和共享根域。
+ * 下方 s_alloc 枚举记录分配进度，便于失败时只回收已取得的资源。
+ */
 struct s_data {
 #ifdef CONFIG_NUMA
 	int			sd_allnodes;
@@ -6903,6 +7859,10 @@ enum s_alloc {
 static DEFINE_PER_CPU(struct static_sched_domain, cpu_domains);
 static DEFINE_PER_CPU(struct static_sched_group, sched_groups);
 
+/*
+ * SMT 层把各逻辑 CPU 作为独立组，上层还可以把共享硬件资源的
+ * 若干逻辑 CPU 看作同一组。
+ */
 static int
 cpu_to_cpu_group(int cpu, const struct cpumask *cpu_map,
 		 struct sched_group **sg, struct cpumask *unused)
@@ -7013,6 +7973,10 @@ static int cpu_to_allnodes_group(int cpu, const struct cpumask *cpu_map,
 	return group;
 }
 
+/*
+ * NUMA 组的处理能力由下层组累加。只在各组第一个 CPU 处累计，
+ * 否则一个拥有多个逻辑 CPU 的组会被重复相加。
+ */
 static void init_numa_sched_groups_power(struct sched_group *group_head)
 {
 	struct sched_group *sg = group_head;
@@ -7039,6 +8003,10 @@ static void init_numa_sched_groups_power(struct sched_group *group_head)
 	} while (sg != group_head);
 }
 
+/*
+ * 按 NUMA 节点构造调度组，标记已覆盖的 CPU，逐步纳入其他节点。
+ * 同一层的各组共同覆盖本域允许参与均衡的 CPU。
+ */
 static int build_numa_sched_groups(struct s_data *d,
 				   const struct cpumask *cpu_map, int num)
 {
@@ -7148,6 +8116,12 @@ static void free_sched_groups(const struct cpumask *cpu_map,
 #endif /* CONFIG_NUMA */
 
 /*
+ * group_weight 表示组内逻辑 CPU 个数，cpu_power 表示估计处理能力。
+ * 若多个硬件线程共享执行资源，要按 smt_gain 折算，不能简单把
+ * 每个逻辑 CPU 都当成一个独立物理核心。
+ */
+
+/*
  * Initialize sched groups cpu_power.
  *
  * cpu_power indicates the capacity of sched group, which is used while
@@ -7254,6 +8228,10 @@ static int __init setup_relax_domain_level(char *str)
 }
 __setup("relax_domain_level=", setup_relax_domain_level);
 
+/*
+ * 比较请求的层级和当前域的层级，控制唤醒和刚进入空闲时的均衡范围。
+ * 两个标志一起调整，周期均衡还有自己的触发条件。
+ */
 static void set_domain_attribute(struct sched_domain *sd,
 				 struct sched_domain_attr *attr)
 {
@@ -7275,6 +8253,10 @@ static void set_domain_attribute(struct sched_domain *sd,
 	}
 }
 
+/*
+ * 根据已经完成的分配阶段逆序清理。各 case 有意继续向下执行，
+ * 使较晚失败的路径也能释放之前成功取得的资源。
+ */
 static void __free_domain_allocs(struct s_data *d, enum s_alloc what,
 				 const struct cpumask *cpu_map)
 {
@@ -7311,6 +8293,10 @@ static void __free_domain_allocs(struct s_data *d, enum s_alloc what,
 	}
 }
 
+/*
+ * 逐项分配构造拓扑所需的掩码和根域。返回值表示已经到达的分配阶段，
+ * 由调用者据此决定继续构造或进入对应清理分支。
+ */
 static enum s_alloc __visit_domain_allocation_hell(struct s_data *d,
 						   const struct cpumask *cpu_map)
 {
@@ -7350,6 +8336,7 @@ static enum s_alloc __visit_domain_allocation_hell(struct s_data *d,
 	return sa_rootdomain;
 }
 
+/* 若启用 NUMA，先建立外层节点域。其余拓扑层再把更小的域挂到下面。 */
 static struct sched_domain *__build_numa_sched_domains(struct s_data *d,
 	const struct cpumask *cpu_map, struct sched_domain_attr *attr, int i)
 {
@@ -7381,6 +8368,7 @@ static struct sched_domain *__build_numa_sched_domains(struct s_data *d,
 	return sd;
 }
 
+/* 以当前分区在本节点内的 CPU 集合作为跨度，双向连接父域和子域。 */
 static struct sched_domain *__build_cpu_sched_domain(struct s_data *d,
 	const struct cpumask *cpu_map, struct sched_domain_attr *attr,
 	struct sched_domain *parent, int i)
@@ -7431,6 +8419,7 @@ static struct sched_domain *__build_mc_sched_domain(struct s_data *d,
 	return sd;
 }
 
+/* 若启用 SMT，以共享物理核心的硬件线程与当前分区的交集建立内层域。 */
 static struct sched_domain *__build_smt_sched_domain(struct s_data *d,
 	const struct cpumask *cpu_map, struct sched_domain_attr *attr,
 	struct sched_domain *parent, int i)
@@ -7448,6 +8437,10 @@ static struct sched_domain *__build_smt_sched_domain(struct s_data *d,
 	return sd;
 }
 
+/*
+ * 各层使用不同的拓扑掩码及分组函数。共享同一范围的 CPU 可由
+ * 其中第一个 CPU 负责建组，避免重复初始化同一组链表。
+ */
 static void build_sched_groups(struct s_data *d, enum sched_domain_level l,
 			       const struct cpumask *cpu_map, int cpu)
 {
@@ -7499,6 +8492,12 @@ static void build_sched_groups(struct s_data *d, enum sched_domain_level l,
 }
 
 /*
+ * 构造一个 CPU 分区内的调度拓扑。先自外向内建立每个 CPU 的域链，
+ * 再划分每层的组，自内向外汇总处理能力，最后把域链连接到运行队列。
+ * 调度域描述在哪些 CPU 之间均衡，任务组则描述任务之间如何分配份额。
+ */
+
+/*
  * Build sched domains for a given set of cpus and attach the sched domains
  * to the individual cpus
  */
@@ -7520,6 +8519,8 @@ static int __build_sched_domains(const struct cpumask *cpu_map,
 
 	/*
 	 * Set up domains for cpus specified by the cpu_map.
+	 *
+	 * 每个 CPU 从自己的 NUMA 节点出发构造域链，所有层都受 cpu_map 约束。
 	 */
 	for_each_cpu(i, cpu_map) {
 		cpumask_and(d.nodemask, cpumask_of_node(cpu_to_node(i)),
@@ -7532,6 +8533,7 @@ static int __build_sched_domains(const struct cpumask *cpu_map,
 		sd = __build_smt_sched_domain(&d, cpu_map, attr, sd, i);
 	}
 
+	/* 第二轮按拓扑划分每层的候选组，后续以组为单位比较负载。 */
 	for_each_cpu(i, cpu_map) {
 		build_sched_groups(&d, SD_LV_SIBLING, cpu_map, i);
 		build_sched_groups(&d, SD_LV_BOOK, cpu_map, i);
@@ -7553,6 +8555,7 @@ static int __build_sched_domains(const struct cpumask *cpu_map,
 #endif
 
 	/* Calculate CPU power for physical packages and nodes */
+/* 先初始化底层组的处理能力，随后向上汇总，顺序与此前构造域链相反。 */
 #ifdef CONFIG_SCHED_SMT
 	for_each_cpu(i, cpu_map) {
 		sd = &per_cpu(cpu_domains, i).sd;
@@ -7591,6 +8594,7 @@ static int __build_sched_domains(const struct cpumask *cpu_map,
 #endif
 
 	/* Attach the domains */
+	/* 最后把最内层的可用域交给 cpu_attach_domain()，供选址和均衡遍历。 */
 	for_each_cpu(i, cpu_map) {
 #ifdef CONFIG_SCHED_SMT
 		sd = &per_cpu(cpu_domains, i).sd;
@@ -7666,6 +8670,11 @@ void free_sched_domains(cpumask_var_t doms[], unsigned int ndoms)
 }
 
 /*
+ * 初始分区覆盖给定 CPU 集合中未被隔离的成员。分区调整时还可由
+ * cpuset 提供多组 CPU 掩码，分别建立相互独立的均衡范围。
+ */
+
+/*
  * Set up scheduler domains and groups. Callers must hold the hotplug lock.
  * For now this just excludes isolated cpus, but could be used to
  * exclude other special cases in the future.
@@ -7692,6 +8701,8 @@ static void arch_destroy_sched_domains(const struct cpumask *cpu_map,
 {
 	free_sched_groups(cpu_map, tmpmask);
 }
+
+/* 先把队列挂回默认根域并撤下旧域指针，再等待旧读者离开后释放组。 */
 
 /*
  * Detach sched domains from a group of cpus specified in cpu_map
@@ -7724,6 +8735,12 @@ static int dattrs_equal(struct sched_domain_attr *cur, int idx_cur,
 			new ? (new + idx_new) : &tmp,
 			sizeof(struct sched_domain_attr));
 }
+
+/*
+ * 分区变更由 sched_domains_mutex 串行化。第一遍找出需要拆除的
+ * 旧分区，第二遍建立缺少的新分区。掩码与属性都相同且硬件拓扑
+ * 未改变时可复用原有调度域，避免打断无关 CPU 的均衡状态。
+ */
 
 /*
  * Partition sched domains as specified by the 'ndoms_new'
@@ -7780,6 +8797,7 @@ match1:
 		;
 	}
 
+	/* 没有传入掩码数组时准备默认的非隔离集合，实际构建数量看 ndoms_new。 */
 	if (doms_new == NULL) {
 		ndoms_cur = 0;
 		doms_new = &fallback_doms;
@@ -7826,6 +8844,10 @@ static void arch_reinit_sched_domains(void)
 	put_online_cpus();
 }
 
+/*
+ * 修改 SMT 或多核节能均衡级别后重建调度域，使新策略进入拓扑配置。
+ * 此处调节的是任务放置策略，CPU 频率控制另见 drivers/cpufreq/。
+ */
 static ssize_t sched_power_savings_store(const char *buf, size_t count, int smt)
 {
 	unsigned int level = 0;
@@ -7937,6 +8959,10 @@ static int cpuset_cpu_inactive(struct notifier_block *nfb, unsigned long action,
 	}
 }
 
+/*
+ * CPU 即将下线时停用该队列的实时运行预算管理，若下线失败或再次
+ * 上线则恢复，避免继续从不可用 CPU 借用实时预算。
+ */
 static int update_runtime(struct notifier_block *nfb,
 				unsigned long action, void *hcpu)
 {
@@ -7960,6 +8986,11 @@ static int update_runtime(struct notifier_block *nfb,
 	}
 }
 
+/*
+ * 第二阶段初始化。init/main.c 的 kernel_init() 在 smp_init() 之后
+ * 调用这里，此时可以根据活跃 CPU 的拓扑建立均衡域，注册热插拔
+ * 处理函数，调整初始任务的亲和性并按在线 CPU 数缩放调度参数。
+ */
 void __init sched_init_smp(void)
 {
 	cpumask_var_t non_isolated_cpus;
@@ -7975,6 +9006,7 @@ void __init sched_init_smp(void)
 	get_online_cpus();
 	mutex_lock(&sched_domains_mutex);
 	arch_init_sched_domains(cpu_active_mask);
+	/* 为初始化线程选取非隔离 CPU，若集合为空则保留当前 CPU 作为退路。 */
 	cpumask_andnot(non_isolated_cpus, cpu_possible_mask, cpu_isolated_map);
 	if (cpumask_empty(non_isolated_cpus))
 		cpumask_set_cpu(smp_processor_id(), non_isolated_cpus);
@@ -8006,6 +9038,10 @@ void __init sched_init_smp(void)
 
 const_debug unsigned int sysctl_timer_migration = 1;
 
+/*
+ * include/linux/sched.h 用 __sched 把 schedule() 等函数放入 .sched.text。
+ * 这里用链接器给出的区间判断地址是否属于该段，也把锁函数算在内。
+ */
 int in_sched_functions(unsigned long addr)
 {
 	return in_lock_functions(addr) ||
@@ -8013,6 +9049,10 @@ int in_sched_functions(unsigned long addr)
 		&& addr < (unsigned long)__sched_text_end);
 }
 
+/*
+ * 初始时间线为空。min_vruntime 从负偏移转换为 u64，比较虚拟时间
+ * 时要结合 sched_fair.c 中对差值的有符号解释，不能只看绝对数值。
+ */
 static void init_cfs_rq(struct cfs_rq *cfs_rq, struct rq *rq)
 {
 	cfs_rq->tasks_timeline = RB_ROOT;
@@ -8027,6 +9067,10 @@ static void init_cfs_rq(struct cfs_rq *cfs_rq, struct rq *rq)
 	cfs_rq->min_vruntime = (u64)(-(1LL << 20));
 }
 
+/*
+ * 每个实时优先级初始化一条空链表。清除可用下标并在 MAX_RT_PRIO
+ * 设置位图哨兵，最高优先级的初值也用这个越界下标表示暂无任务。
+ */
 static void init_rt_rq(struct rt_rq *rt_rq, struct rq *rq)
 {
 	struct rt_prio_array *array;
@@ -8064,6 +9108,11 @@ static void init_rt_rq(struct rt_rq *rt_rq, struct rq *rq)
 }
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
+/*
+ * 建立组实体的两个方向。se->cfs_rq 指向它参加竞争的父层队列，
+ * se->my_q 指向它所代表的组内队列。选中组实体后沿 my_q 继续选，
+ * 直到找到任务实体。根组直接使用 rq->cfs，传入的 se 为空。
+ */
 static void init_tg_cfs_entry(struct task_group *tg, struct cfs_rq *cfs_rq,
 				struct sched_entity *se, int cpu,
 				struct sched_entity *parent)
@@ -8090,6 +9139,7 @@ static void init_tg_cfs_entry(struct task_group *tg, struct cfs_rq *cfs_rq,
 #endif
 
 #ifdef CONFIG_RT_GROUP_SCHED
+/* 实时组同样按 CPU 关联父实体和子队列，另从组带宽初始化本地运行预算。 */
 static void init_tg_rt_entry(struct task_group *tg, struct rt_rq *rt_rq,
 		struct sched_rt_entity *rt_se, int cpu,
 		struct sched_rt_entity *parent)
@@ -8116,6 +9166,11 @@ static void init_tg_rt_entry(struct task_group *tg, struct rt_rq *rt_rq,
 }
 #endif
 
+/*
+ * 启动时的第一阶段，入口是 init/main.c 的 start_kernel()。此时尚未
+ * 建立完整 SMP 拓扑，先让每个可能存在的 CPU 拥有可用的运行队列，
+ * 让启动任务具备调度所需状态。再到 sched_init_smp() 查看第二阶段。
+ */
 void __init sched_init(void)
 {
 	int i, j;
@@ -8130,6 +9185,10 @@ void __init sched_init(void)
 #ifdef CONFIG_CPUMASK_OFFSTACK
 	alloc_size += num_possible_cpus() * cpumask_size();
 #endif
+	/*
+	 * 按配置一次分配根组的指针数组和可选的均衡临时掩码。后续按
+	 * nr_cpu_ids 或实际可能的 CPU 数分段使用同一块内存。
+	 */
 	if (alloc_size) {
 		ptr = (unsigned long)kzalloc(alloc_size, GFP_NOWAIT);
 
@@ -8158,9 +9217,11 @@ void __init sched_init(void)
 	}
 
 #ifdef CONFIG_SMP
+	/* 先准备默认根域，等真正的 SMP 拓扑建立后再调整各队列的归属。 */
 	init_defrootdomain();
 #endif
 
+	/* 用全局配置初始化默认实时带宽。启用组调度后根组也有自己的带宽对象。 */
 	init_rt_bandwidth(&def_rt_bandwidth,
 			global_rt_period(), global_rt_runtime());
 
@@ -8175,6 +9236,7 @@ void __init sched_init(void)
 	autogroup_init(&init_task);
 #endif /* CONFIG_CGROUP_SCHED */
 
+	/* 遍历所有可能出现的 CPU，为后续热插拔保留已初始化的运行队列。 */
 	for_each_possible_cpu(i) {
 		struct rq *rq;
 
@@ -8183,6 +9245,7 @@ void __init sched_init(void)
 		rq->nr_running = 0;
 		rq->calc_load_active = 0;
 		rq->calc_load_update = jiffies + LOAD_FREQ;
+		/* 分别建立公平类的红黑树和实时类的优先级队列，初始都为空。 */
 		init_cfs_rq(&rq->cfs, rq);
 		init_rt_rq(&rq->rt, rq);
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -8206,6 +9269,8 @@ void __init sched_init(void)
 		 *
 		 * We achieve this by letting root_task_group's tasks sit
 		 * directly in rq->cfs (i.e root_task_group->se[] = NULL).
+		 *
+		 * 根组直接使用每 CPU 的顶层公平队列，无需额外的父层实体。
 		 */
 		init_tg_cfs_entry(&root_task_group, &rq->cfs, NULL, i, NULL);
 #endif /* CONFIG_FAIR_GROUP_SCHED */
@@ -8233,6 +9298,7 @@ void __init sched_init(void)
 		rq->online = 0;
 		rq->idle_stamp = 0;
 		rq->avg_idle = 2*sysctl_sched_migration_cost;
+		/* 先接入默认根域。此时 rq->sd 为空，跨核均衡域链尚未建立。 */
 		rq_attach_root(rq, &def_root_domain);
 #ifdef CONFIG_NO_HZ
 		rq->nohz_balance_kick = 0;
@@ -8250,6 +9316,9 @@ void __init sched_init(void)
 #endif
 
 #ifdef CONFIG_SMP
+	/*
+	 * 把 SCHED_SOFTIRQ 与公平调度文件中的 run_rebalance_domains 关联起来。
+	 */
 	open_softirq(SCHED_SOFTIRQ, run_rebalance_domains);
 #endif
 
@@ -8259,6 +9328,8 @@ void __init sched_init(void)
 
 	/*
 	 * The boot idle thread does lazy MMU switching as well:
+	 *
+	 * 初始任务借用 init_mm，在正式运行用户任务前进入惰性 TLB 模式。
 	 */
 	atomic_inc(&init_mm.mm_count);
 	enter_lazy_tlb(&init_mm, current);
@@ -8268,6 +9339,8 @@ void __init sched_init(void)
 	 * called from this thread, however somewhere below it might be,
 	 * but because we are the idle thread, we just pick up running again
 	 * when this runqueue becomes "idle".
+	 *
+	 * 先建立启动 CPU 的 current 和 idle，后面还会临时切到公平类。
 	 */
 	init_idle(current, smp_processor_id());
 
@@ -8275,6 +9348,9 @@ void __init sched_init(void)
 
 	/*
 	 * During early bootup we pretend to be a normal task:
+	 *
+	 * 启动期间暂用公平类。到 rest_init() 再由 init_idle_bootup_task()
+	 * 把它改为空闲类，为第一次正常调度做准备。
 	 */
 	current->sched_class = &fair_sched_class;
 
@@ -8293,6 +9369,7 @@ void __init sched_init(void)
 		zalloc_cpumask_var(&cpu_isolated_map, GFP_NOWAIT);
 #endif /* SMP */
 
+	/* 调度器基本结构已经可用，后续检查可据此区分早期启动阶段。 */
 	scheduler_running = 1;
 }
 
@@ -8304,6 +9381,10 @@ static inline int preempt_count_equals(int preempt_offset)
 	return (nested == preempt_offset);
 }
 
+/*
+ * 调试可能睡眠的调用。结合抢占计数、中断状态等条件发现不适合
+ * 阻塞的位置，报告调用点并打印栈，帮助定位持锁睡眠等问题。
+ */
 void __might_sleep(const char *file, int line, int preempt_offset)
 {
 #ifdef in_atomic
@@ -8352,6 +9433,10 @@ static void normalize_task(struct rq *rq, struct task_struct *p)
 	check_class_changed(rq, p, prev_class, old_prio);
 }
 
+/*
+ * 紧急恢复路径遍历任务并尝试恢复普通调度策略，避免实时任务长期
+ * 占据 CPU。不要把这段特殊处理当作正常创建任务的默认流程。
+ */
 void normalize_rt_tasks(void)
 {
 	struct task_struct *g, *p;
@@ -8461,6 +9546,10 @@ static void free_fair_sched_group(struct task_group *tg)
 }
 
 static
+/*
+ * 为公平调度组按 CPU 分配组内队列和代表该组的实体，随后将它们
+ * 连接到父组对应 CPU 的队列，使竞争沿同一 CPU 上的层次展开。
+ */
 int alloc_fair_sched_group(struct task_group *tg, struct task_group *parent)
 {
 	struct cfs_rq *cfs_rq;
@@ -8549,6 +9638,10 @@ static void free_rt_sched_group(struct task_group *tg)
 }
 
 static
+/*
+ * 新实时组为各 CPU 准备独立队列，初始周期取自默认带宽，预算为 0。
+ * 迁入实时任务前需要分配运行预算，见 sched_rt_can_attach()。
+ */
 int alloc_rt_sched_group(struct task_group *tg, struct task_group *parent)
 {
 	struct rt_rq *rt_rq;
@@ -8611,6 +9704,10 @@ static void free_sched_group(struct task_group *tg)
 }
 
 /* allocate runqueue etc for a new task group */
+/*
+ * 创建调度组时先分配并初始化各调度类需要的对象，再在任务组锁
+ * 保护下加入全局链表和父组的子组链表，供 RCU 读者遍历。
+ */
 struct task_group *sched_create_group(struct task_group *parent)
 {
 	struct task_group *tg;
@@ -8651,6 +9748,10 @@ static void free_sched_group_rcu(struct rcu_head *rhp)
 }
 
 /* Destroy runqueue etc associated with a task group */
+/*
+ * 先从各 CPU 的公平队列管理链表及组树中移除，再通过 call_rcu()
+ * 延迟释放对象，使已经开始遍历旧链表的读者可以安全结束。
+ */
 void sched_destroy_group(struct task_group *tg)
 {
 	unsigned long flags;
@@ -8668,6 +9769,12 @@ void sched_destroy_group(struct task_group *tg)
 	/* wait for possible concurrent references to cfs_rqs complete */
 	call_rcu(&tg->rcu, free_sched_group_rcu);
 }
+
+/*
+ * 这里变更的是任务所属调度组，任务可以留在原 CPU。先按旧层次
+ * 撤销排队和运行状态，再切换组指针并恢复。公平类还需要处理不同
+ * 组队列之间的虚拟时间基准，见 task_move_group_fair()。
+ */
 
 /* change task's runqueue when it moves between groups.
  *	The caller of this function should have put the task in its new group
@@ -8709,6 +9816,11 @@ void sched_move_task(struct task_struct *tsk)
 #ifdef CONFIG_FAIR_GROUP_SCHED
 static DEFINE_MUTEX(shares_mutex);
 
+/*
+ * shares 决定公平组在父层竞争时的相对权重。根组没有上层实体，
+ * 不能在这里设置份额。先限制输入范围，再逐 CPU 加锁，沿调度实体
+ * 父链更新各层份额。对空闲 CPU 而言，份额也不构成固定的使用上限。
+ */
 int sched_group_set_shares(struct task_group *tg, unsigned long shares)
 {
 	int i;
@@ -8759,6 +9871,7 @@ unsigned long sched_group_shares(struct task_group *tg)
  */
 static DEFINE_MUTEX(rt_constraints_mutex);
 
+/* 用 20 位小数的定点比例比较不同周期的实时预算。无限额在此按 1 计算。 */
 static unsigned long to_ratio(u64 period, u64 runtime)
 {
 	if (runtime == RUNTIME_INF)
@@ -8786,6 +9899,11 @@ struct rt_schedulable_data {
 	u64 rt_runtime;
 };
 
+/*
+ * 校验拟议的实时组带宽。有限预算不得超过周期，启用限制时已有
+ * 实时任务的组不能被降为零预算。每组的比例受全局上限约束，且
+ * 所有直接子组的比例之和不能超过父组。校验期间只代入待修改的值。
+ */
 static int tg_schedulable(struct task_group *tg, void *data)
 {
 	struct rt_schedulable_data *d = data;
@@ -8853,6 +9971,10 @@ static int __rt_schedulable(struct task_group *tg, u64 period, u64 runtime)
 	return walk_tg_tree(tg_schedulable, tg_nop, &data);
 }
 
+/*
+ * 先串行校验整棵任务组树，成功后更新组带宽及各 CPU 实时队列的
+ * 预算。检查与提交分开，避免不合法的请求只更新部分队列。
+ */
 static int tg_set_bandwidth(struct task_group *tg,
 		u64 rt_period, u64 rt_runtime)
 {
@@ -8883,6 +10005,7 @@ unlock:
 	return err;
 }
 
+/* 组控制接口使用微秒，内部保存纳秒。负的运行预算转换为不限额哨兵。 */
 int sched_group_set_rt_runtime(struct task_group *tg, long rt_runtime_us)
 {
 	u64 rt_runtime, rt_period;
@@ -8929,6 +10052,7 @@ long sched_group_rt_period(struct task_group *tg)
 	return rt_period_us;
 }
 
+/* 启用实时组调度时，全局参数变化也要重新检查所有组的带宽约束。 */
 static int sched_rt_global_constraints(void)
 {
 	u64 runtime, period;
@@ -8955,6 +10079,7 @@ static int sched_rt_global_constraints(void)
 	return ret;
 }
 
+/* 组的实时运行预算为 0 时，实时任务迁入后没有执行机会，因此拒绝迁入。 */
 int sched_rt_can_attach(struct task_group *tg, struct task_struct *tsk)
 {
 	/* Don't accept realtime tasks when there is no way for them to run */
@@ -8965,6 +10090,7 @@ int sched_rt_can_attach(struct task_group *tg, struct task_struct *tsk)
 }
 
 #else /* !CONFIG_RT_GROUP_SCHED */
+/* 没有实时组调度时，直接向每个 CPU 的顶层实时队列传播全局预算。 */
 static int sched_rt_global_constraints(void)
 {
 	unsigned long flags;
@@ -8994,6 +10120,10 @@ static int sched_rt_global_constraints(void)
 }
 #endif /* CONFIG_RT_GROUP_SCHED */
 
+/*
+ * 通过 sysctl 写实时参数时先保存旧值。若新的周期和预算未通过
+ * 约束检查，就把两项都恢复，成功后再更新默认带宽对象。
+ */
 int sched_rt_handler(struct ctl_table *table, int write,
 		void __user *buffer, size_t *lenp,
 		loff_t *ppos)
@@ -9033,6 +10163,7 @@ static inline struct task_group *cgroup_tg(struct cgroup *cgrp)
 			    struct task_group, css);
 }
 
+/* CPU 控制器的根 cgroup 复用启动时的根任务组，子组则逐层创建。 */
 static struct cgroup_subsys_state *
 cpu_cgroup_create(struct cgroup_subsys *ss, struct cgroup *cgrp)
 {
@@ -9059,6 +10190,10 @@ cpu_cgroup_destroy(struct cgroup_subsys *ss, struct cgroup *cgrp)
 	sched_destroy_group(tg);
 }
 
+/*
+ * 迁入前检查调度类和实时预算。未启用实时组调度时，此路径只允许
+ * 公平类任务迁入。整组迁移还要检查线程组中的其他线程。
+ */
 static int
 cpu_cgroup_can_attach_task(struct cgroup *cgrp, struct task_struct *tsk)
 {
@@ -9095,6 +10230,7 @@ cpu_cgroup_can_attach(struct cgroup_subsys *ss, struct cgroup *cgrp,
 	return 0;
 }
 
+/* cgroup 框架更新归属后，通过 sched_move_task() 同步调度器中的实体关系。 */
 static void
 cpu_cgroup_attach(struct cgroup_subsys *ss, struct cgroup *cgrp,
 		  struct cgroup *old_cont, struct task_struct *tsk,
@@ -9165,6 +10301,10 @@ static u64 cpu_rt_period_read_uint(struct cgroup *cgrp, struct cftype *cft)
 }
 #endif /* CONFIG_RT_GROUP_SCHED */
 
+/*
+ * 这里注册 CPU 控制器的文件回调。可用的权重和实时预算接口取决于
+ * 编译时是否启用了对应的组调度选项。
+ */
 static struct cftype cpu_files[] = {
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	{
@@ -9216,6 +10356,11 @@ struct cgroup_subsys cpu_cgroup_subsys = {
  */
 
 /* track cpu usage of a group of tasks and its child groups */
+/*
+ * cpuacct 用于统计各组消耗的处理器时间。cpuusage 按 CPU 累计
+ * 实际运行纳秒数，cpustat 分开记录用户态和系统态。改变统计分组
+ * 与设置调度权重是两项独立操作。
+ */
 struct cpuacct {
 	struct cgroup_subsys_state css;
 	/* cpuusage holds pointer to a u64-type object on every cpu */
@@ -9286,6 +10431,10 @@ cpuacct_destroy(struct cgroup_subsys *ss, struct cgroup *cgrp)
 	kfree(ca);
 }
 
+/*
+ * 32 位机器读取 64 位累计量可能需要两次访问，因此借助对应的 rq 锁
+ * 防止读到一次更新前后的两个半值。写入路径也做同样的保护。
+ */
 static u64 cpuacct_cpuusage_read(struct cpuacct *ca, int cpu)
 {
 	u64 *cpuusage = per_cpu_ptr(ca->cpuusage, cpu);
@@ -9322,6 +10471,10 @@ static void cpuacct_cpuusage_write(struct cpuacct *ca, int cpu, u64 val)
 }
 
 /* return total cpu usage (in nanoseconds) of a group */
+/*
+ * 汇总 present CPU 上的使用时间。多核并行时，组内任务累计的 CPU
+ * 时间可以超过同一观察窗口的实际经过时间。
+ */
 static u64 cpuusage_read(struct cgroup *cgrp, struct cftype *cft)
 {
 	struct cpuacct *ca = cgroup_ca(cgrp);
@@ -9334,6 +10487,7 @@ static u64 cpuusage_read(struct cgroup *cgrp, struct cftype *cft)
 	return totalcpuusage;
 }
 
+/* usage 只允许写入 0 来逐 CPU 清零，不接受任意非零的初始值。 */
 static int cpuusage_write(struct cgroup *cgrp, struct cftype *cftype,
 								u64 reset)
 {
@@ -9373,6 +10527,10 @@ static const char *cpuacct_stat_desc[] = {
 	[CPUACCT_STAT_SYSTEM] = "system",
 };
 
+/*
+ * stat 将用户态和系统态计数转换为用户可见的时钟单位。它与 usage
+ * 的纳秒值单位不同，批量更新还可能使短时间内读出的结果有偏差。
+ */
 static int cpuacct_stats_show(struct cgroup *cgrp, struct cftype *cft,
 		struct cgroup_map_cb *cb)
 {
@@ -9407,6 +10565,11 @@ static int cpuacct_populate(struct cgroup_subsys *ss, struct cgroup *cgrp)
 {
 	return cgroup_add_files(cgrp, ss, files, ARRAY_SIZE(files));
 }
+
+/*
+ * 在任务所在 CPU 的计数槽里增加这段执行时间，再沿父链逐级累计。
+ * 父组的读数已经包含后代的贡献，统计总量时不能把父组与子组相加。
+ */
 
 /*
  * charge this task's execution time to its accounting group.
@@ -9453,6 +10616,11 @@ static void cpuacct_charge(struct task_struct *tsk, u64 cputime)
 #endif
 
 /*
+ * 对用户时间和系统时间分别向上累计。SMP 下将小额更新暂存在
+ * 每 CPU 计数中，达到批量阈值再合并，减少多个 CPU 争用同一计数器。
+ */
+
+/*
  * Charge the system/user time to the task's accounting group.
  */
 static void cpuacct_update_stats(struct task_struct *tsk,
@@ -9482,4 +10650,3 @@ struct cgroup_subsys cpuacct_subsys = {
 	.subsys_id = cpuacct_subsys_id,
 };
 #endif	/* CONFIG_CGROUP_CPUACCT */
-
