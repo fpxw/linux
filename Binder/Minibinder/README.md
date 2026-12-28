@@ -1,6 +1,6 @@
 # Minibinder：自己动手写一个极简binder
 
-王章健 · 2025-03-16 · Android / IPC · [原文链接（rightsubtree）](https://rightsubtree.com/posts/write-a-mini-binder-all-by-yourself/)
+Android / IPC · [原文链接（rightsubtree）](https://rightsubtree.com/posts/write-a-mini-binder-all-by-yourself/)
 
 ## 目录
 
@@ -63,9 +63,6 @@ github 地址如下：
 
 [https://github.com/rightsubtree/minibinder](https://github.com/rightsubtree/minibinder)
 
-这些代码源自我在某个前东家时搞的一次内部培训，整体上基于Android kernel 4.19版本，大约对应于Android 9~10前后。最近整理电脑重新发现了它，感觉自己写得还不错，就厚着脸皮拿出来跟大家分享一下了。其中驱动层代码大约800行，应用层client+server合计约400多行，相比原生binder的鸿篇巨著，几乎瘦身到极致了。
-
-出于简化的目的，minibinder仅仅选择了原生binder最核心的流程和逻辑，而且是在64位Linux上编译和运行的，读者可以自行修改代码添加想要的功能，可以对照着日志逐行分析（本文接下来也正是对着日志讲解的），作者的期望是，读者可以通过这个minibinder在几个小时内搞懂binder的最基础也是最核心的知识。
 
 代码仅在64位的Linux环境里测试过，基本用法见下面：
 
